@@ -65,10 +65,13 @@ class CellCenteredPatcher:
     Fractional centres are floored. For even patch sizes the centre pixel is at
     index ``patch_size_target // 2``. ``coords`` saved in HDF5 are top-left
     native pixel coordinates (possibly negative); ``centers`` retain the cell
-    locations. No spatial rescaling is performed.
+    locations. ``patch_size_target`` is the native crop size; when
+    ``output_size`` is given, each crop is resized (bilinear) to that size,
+    as HEST does when ``target_pixel_size`` differs from the slide's.
     """
 
-    def __init__(self, image, coords, patch_size_target=32, name=None, *, padding_value=0):
+    def __init__(self, image, coords, patch_size_target=32, name=None, *, padding_value=0,
+                 output_size=None):
         if len(image.shape) != 3 or image.shape[2] != 3 or np.dtype(image.dtype) != np.uint8:
             raise ValueError("image must be an H x W x 3 uint8 RGB array")
         if not isinstance(patch_size_target, (int, np.integer)) or patch_size_target <= 0:
@@ -78,6 +81,8 @@ class CellCenteredPatcher:
             raise ValueError("coords must be a finite N x 2 array in (x, y) order")
         if not 0 <= padding_value <= 255 or int(padding_value) != padding_value:
             raise ValueError("padding_value must be an integer between 0 and 255")
+        if output_size is not None and (not isinstance(output_size, (int, np.integer)) or output_size <= 0):
+            raise ValueError("output_size must be a positive integer or None")
         self.image, self.name = image, name
         self.height, self.width = image.shape[:2]
         if ((coords < 0).any() or (coords[:, 0] >= self.width).any()
@@ -86,6 +91,7 @@ class CellCenteredPatcher:
         self.coords = np.floor(coords).astype(np.int64)
         self.patch_size_target = int(patch_size_target)
         self.padding_value = int(padding_value)
+        self.output_size = int(output_size) if output_size is not None else self.patch_size_target
 
     def __len__(self):
         return len(self.coords)
@@ -98,6 +104,10 @@ class CellCenteredPatcher:
             x1, y1 = min(self.width, left + size), min(self.height, top + size)
             patch = np.full((size, size, 3), self.padding_value, dtype=np.uint8)
             patch[y0-top:y1-top, x0-left:x1-left] = _numpy(self.image[y0:y1, x0:x1, :])
+            if self.output_size != size:
+                from PIL import Image
+                patch = np.asarray(Image.fromarray(patch).resize(
+                    (self.output_size, self.output_size), Image.BILINEAR))
             yield patch, int(x), int(y)
 
     def to_h5(self, path, barcodes=None):
@@ -115,14 +125,15 @@ class CellCenteredPatcher:
             raise ValueError("barcodes must be unique and match the number of cells")
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        size = self.patch_size_target
+        size, out = self.patch_size_target, self.output_size
         with tempfile.TemporaryDirectory(prefix=".cell-patches-", dir=path.parent) as staging:
             staged = Path(staging) / path.name
             with h5py.File(staged, "w") as f:
                 f.attrs.update(schema="gutdecoder.cell_centered.v1", padding_value=self.padding_value)
-                images = f.create_dataset("img", (len(self), size, size, 3), dtype="u1",
-                                          chunks=(1, size, size, 3))
-                images.attrs["patch_size_target"] = size
+                images = f.create_dataset("img", (len(self), out, out, 3), dtype="u1",
+                                          chunks=(1, out, out, 3))
+                images.attrs["patch_size_target"] = out
+                images.attrs["patch_size_native"] = size
                 if self.name is not None:
                     images.attrs["name"] = str(self.name)
                 coords = f.create_dataset("coords", data=self.coords - size // 2)

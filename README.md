@@ -80,6 +80,41 @@ python -m gutdecoder.inference.spatial_plot --run_dir predictions/ --wsi_root sl
 python -m gutdecoder.reader.spot_pooling <SampleID> --feature-col cell_type
 ```
 
+### Cell-level samples from Xenium experiments
+
+`reader/xenium_cells.py` reads a Xenium output folder (`experiment.xenium`, `cell_feature_matrix.h5`,
+`cells.parquet`) with its post-Xenium H&E and alignment matrix, using the same columns of
+`metadata/xenium_directory.xlsx` as the HEST reader (`directory`, `Directory`, `PostHnE`,
+`alignment`, `crop_100_um`, `run`, `Slide`, `Roi`). Each ROI becomes a HEST-style folder with one
+observation per cell instead of pseudo-spots:
+
+```
+xenium_data/XeniumPR1_cell/slide1/ROI1/
+  aligned_adata.h5ad        raw counts per cell; obsm['spatial'] = H&E pixel (x, y)
+  aligned_fullres_HE.tif    symlink to the H&E image
+  metrics.json              pixel sizes, image size, cell/gene counts, Xenium run info
+  patches/ROI1.h5           cell-centred crops; barcode == aligned_adata.obs_names
+  spatial_plots/cells.png
+```
+
+Cells outside the H&E image, inside the `crop_100_um` exclusion regions, or with zero counts are
+dropped. The output can be passed straight to `create_benchmark_data_multislide` and the benchmark.
+
+```bash
+python -m gutdecoder.reader.xenium_cells XeniumPR1S1ROI1 XeniumPR1S1ROI2 --target-patch-size 32
+# resample to a fixed resolution, as HEST does: 64 px at 0.5 µm/px = 32 µm crops
+python -m gutdecoder.reader.xenium_cells XeniumPR1S1ROI1 --target-patch-size 64 --target-pixel-size 0.5
+```
+
+```python
+from gutdecoder.reader.xenium_cells import process_xenium_directory, build_xenium_cell_sample
+from gutdecoder.utils.prepare_eval_data import create_benchmark_data_multislide
+
+process_xenium_directory(sample_ids=["XeniumPR1S1ROI1", "XeniumPR1S1ROI2"], target_patch_size=32)
+create_benchmark_data_multislide("eval/data/XeniumPR1_cell", K=4, prefix="XeniumPR",
+                                 base_root="xenium_data/XeniumPR1_cell", slide_subdirs=["slide1"])
+```
+
 ### Stain normalisation
 
 ```python
