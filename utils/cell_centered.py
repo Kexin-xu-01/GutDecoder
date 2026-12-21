@@ -1,0 +1,172 @@
+"""Prepare cell-level HEST benchmark data from Broad SpatialData Zarr stores.
+
+Adapted from ``notebooks/create_cell_centered_patches_for_hest.ipynb`` (Broad
+challenge ResNet50 + ridge quickstarter). SpatialData is an optional reader;
+array/AnnData preparation does not import it.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tempfile
+
+import numpy as np
+
+from gutdecoder.reader.cell_patching import CellCenteredPatcher, extract_spatial_positions
+from gutdecoder.utils.split_plan import round_robin_plan, write_plan
+
+
+def _sample_name(name):
+    if not name or name in (".", "..") or Path(name).name != name or "\\" in name:
+        raise ValueError(f"Invalid sample name: {name!r}")
+    return name
+
+
+def prepare_cell_sample(image, adata, output_dir, sample_id, *, target_patch_size=32,
+                        size_subset=None, seed=42, padding_value=0, overwrite=False):
+    """Write paired patches and expression without normalizing counts.
+
+    ``image`` is native-resolution RGB HWC; ``adata.obsm['spatial']`` contains
+    matching native (x, y) cell centres. Existing observation names are retained
+    verbatim as patch barcodes. Only one patch is materialized at a time.
+    """
+    sample_id = _sample_name(sample_id)
+    if adata.n_obs == 0 or not adata.obs_names.is_unique or not adata.var_names.is_unique:
+        raise ValueError("Expression must contain cells and unique observation/gene names")
+    if "spatial" not in adata.obsm:
+        raise ValueError("adata.obsm['spatial'] is required in native image pixels")
+    if size_subset is not None and (not isinstance(size_subset, (int, np.integer)) or size_subset <= 0):
+        raise ValueError("size_subset must be a positive integer or None")
+    output_dir = Path(output_dir)
+    patch_path = output_dir / "patches" / f"{sample_id}.h5"
+    expr_path = output_dir / "adata" / f"{sample_id}.h5ad"
+    if not overwrite and (patch_path.exists() or expr_path.exists()):
+        raise FileExistsError(f"Output for {sample_id} already exists; use overwrite=True to replace it")
+    selected = np.arange(adata.n_obs)
+    if size_subset is not None and size_subset < len(selected):
+        selected = np.sort(np.random.default_rng(seed).choice(selected, size_subset, replace=False))
+    expression = adata[selected].copy()
+    patcher = CellCenteredPatcher(image, expression.obsm["spatial"], target_patch_size,
+                                 name=sample_id, padding_value=padding_value)
+    patch_path.parent.mkdir(parents=True, exist_ok=True)
+    expr_path.parent.mkdir(parents=True, exist_ok=True)
+    # Build both outputs successfully before publishing either one.
+    with tempfile.TemporaryDirectory(prefix=".cell-sample-", dir=output_dir) as staging:
+        staged = Path(staging)
+        patcher.to_h5(staged / "patches.h5", expression.obs_names)
+        expression.write_h5ad(staged / "expression.h5ad")
+        (staged / "patches.h5").replace(patch_path)
+        (staged / "expression.h5ad").replace(expr_path)
+    return {"sample_id": sample_id, "patches_path": str(patch_path),
+            "expr_path": str(expr_path), "n_cells": expression.n_obs}
+
+
+def prepare_spatialdata_sample(sdata, output_dir, sample_id, *, table_key="anucleus",
+                               image_key="HE_original", label_key="HE_nuc_original",
+                               cell_id_col="cell_id", gene_symbol_col="gene_symbols", **kwargs):
+    """Adapt the notebook's native-coordinate SpatialData layout to paired files.
+
+    The expression table defines cell order, never the challenge split table.
+    All requested labels must exist. This function does not alter the input.
+    The label image is materialized to calculate centroids; the RGB image stays
+    lazy where the underlying array supports slicing.
+    """
+    expression = sdata[table_key].copy()
+    if expression.obs[cell_id_col].duplicated().any():
+        raise ValueError("Expression table cell IDs must be unique")
+    if gene_symbol_col is not None:
+        expression.var_names = expression.var[gene_symbol_col].astype(str).values
+    expression.obsm["spatial"] = extract_spatial_positions(
+        sdata, expression.obs[cell_id_col], label_key=label_key)
+    image = sdata[image_key]
+    if hasattr(image, "dims"):
+        image = image.transpose("y", "x", "c").data
+    else:
+        # Notebook SpatialData images are CHW. Array-based HWC users should
+        # call prepare_cell_sample directly to avoid ambiguous dimensions.
+        image = np.moveaxis(image, 0, -1)
+    return prepare_cell_sample(image, expression, output_dir, sample_id, **kwargs)
+
+
+def create_cell_splits(dataset_dir, sample_ids=None, *, groups=None, n_folds=None, seed=42):
+    """Write complete sample/group-held-out folds in the existing HEST CSV schema.
+
+    By default each sample is held out once. Supply sample -> patient mappings
+    to keep multiple sections from the same patient together. ``n_folds`` uses
+    every sample exactly once for testing rather than truncating leave-one-out.
+    """
+    dataset_dir = Path(dataset_dir)
+    ids = sorted(sample_ids if sample_ids is not None else
+                 (p.stem for p in (dataset_dir / "patches").glob("*.h5")))
+    if not ids or len(set(ids)) != len(ids):
+        raise ValueError("Provide nonempty unique sample IDs")
+    memberships = {}
+    for sid in ids:
+        _sample_name(sid)
+        for path in [dataset_dir / "patches" / f"{sid}.h5", dataset_dir / "adata" / f"{sid}.h5ad"]:
+            if not path.is_file():
+                raise FileNotFoundError(path)
+        group = groups.get(sid) if groups is not None else sid
+        if group is None or str(group).strip() == "":
+            raise ValueError(f"Missing group for {sid}")
+        memberships.setdefault(group, []).append(sid)
+    k = len(memberships) if n_folds is None else n_folds
+    if not isinstance(k, (int, np.integer)) or not 2 <= k <= len(memberships):
+        raise ValueError("n_folds must be between 2 and the number of independent groups")
+    plan = round_robin_plan(memberships, k, np.random.RandomState(seed))
+    split_dir = dataset_dir / "splits"
+    if split_dir.exists() and any(split_dir.iterdir()):
+        raise FileExistsError(f"Split directory must be empty: {split_dir}")
+    write_plan(split_dir, plan)
+    return plan
+
+
+def prepare_cell_centered_dataset(data_dir, output_dir, sample_ids=None, *, groups=None,
+                                  n_folds=None, seed=42, **kwargs):
+    """Read Zarr samples, prepare paired data, intersect genes and create CV folds.
+
+    Requires the ``spatialdata`` extra. Already normalized challenge targets
+    are preserved. Output is directly consumable by GutDecoder's benchmark.
+    Existing sample outputs require explicit ``overwrite=True``; existing split
+    CSVs must be moved aside before rebuilding a dataset.
+    """
+    import anndata as ad
+    try:
+        import spatialdata as sd
+    except ImportError as exc:
+        raise ImportError("Install gutdecoder[spatialdata] to read SpatialData Zarr stores") from exc
+
+    data_dir, output_dir = Path(data_dir), Path(output_dir)
+    ids = list(sample_ids) if sample_ids is not None else sorted(p.stem for p in data_dir.glob("*.zarr"))
+    if len(ids) < 2 or len(set(ids)) != len(ids):
+        raise ValueError("At least two unique samples are required for training and evaluation")
+    for sid in ids:
+        _sample_name(sid)
+    if groups is not None:
+        for sid in ids:
+            if sid not in groups or groups[sid] is None or str(groups[sid]).strip() == "":
+                raise ValueError(f"Missing group for {sid}")
+    group_count = len(set(groups[sid] for sid in ids)) if groups is not None else len(ids)
+    if group_count < 2 or (n_folds is not None and
+                          (not isinstance(n_folds, (int, np.integer)) or not 2 <= n_folds <= group_count)):
+        raise ValueError("At least two independent groups and a valid n_folds are required")
+    if (output_dir / "splits").exists() and any((output_dir / "splits").iterdir()):
+        raise FileExistsError("Move existing split CSVs aside before preparing the dataset")
+    records, common = [], None
+    for sid in ids:
+        sdata = sd.read_zarr(str(data_dir / f"{sid}.zarr"))
+        record = prepare_spatialdata_sample(sdata, output_dir, sid, seed=seed, **kwargs)
+        records.append(record)
+        expression = ad.read_h5ad(record["expr_path"], backed="r")
+        try:
+            genes = expression.var_names.tolist()
+            gene_set = set(genes)
+            common = genes if common is None else [gene for gene in common if gene in gene_set]
+        finally:
+            expression.file.close()
+        del sdata
+    if not common:
+        raise ValueError("No common genes across samples")
+    (output_dir / "var_genes.json").write_text(json.dumps({"genes": common}, indent=2) + "\n")
+    create_cell_splits(output_dir, ids, groups=groups, n_folds=n_folds, seed=seed)
+    return records

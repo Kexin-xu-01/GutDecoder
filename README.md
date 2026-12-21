@@ -97,3 +97,60 @@ batch_normalize("raw_slides/", "normalised_slides/", reference="reference.tiff",
 ## Acknowledgements
 
 We thank the Mahmood Lab for HEST and TRIDENT.
+
+### Cell-centred patches and training
+
+The Broad challenge notebook workflow is available as package functions and a CLI.
+Install the Zarr reader with `pip install -e '.[spatialdata]'`. Input stores use
+`anucleus` (expression and `obs['cell_id']`), `HE_nuc_original` (integer nucleus
+labels), and `HE_original` (RGB image in native H&E coordinates). Gene symbols
+come from `var['gene_symbols']`; pass `gene_symbol_col=None` to retain gene IDs.
+
+```bash
+python -m gutdecoder.bench.cell_centered prepare raw_zarr/ eval/broad_cells/ \
+  --sample-ids UC1_NI UC1_I UC6_NI UC6_I --target-patch-size 32
+python -m gutdecoder.bench.cell_centered train eval/broad_cells/ results/cell_models/ \
+  --encoder resnet50 --weights-root eval/fm_v1 --device cpu
+```
+
+Preparation writes `patches/<sample>.h5`, `adata/<sample>.h5ad`, a common
+`var_genes.json`, and `splits/train_<fold>.csv` / `test_<fold>.csv`. Patch barcodes
+retain the expression table's observation names, including variable-length IDs.
+Coordinates use native image pixels: `coords` stores crop top-left positions and
+`centers` stores cell locations. Edge crops are padded with zeros so the cell
+stays at the centre. A 32 px crop is not rescaled during patching; the selected
+encoder's transforms determine its input size. Missing nucleus labels raise an
+error instead of assigning artificial locations.
+
+For multiple sections from one patient, use patient-held-out splits:
+
+```python
+from gutdecoder.utils.cell_centered import prepare_cell_centered_dataset
+from gutdecoder.bench.cell_centered import train_cell_centered
+
+prepare_cell_centered_dataset(
+    "raw_zarr/", "eval/broad_cells/",
+    sample_ids=["UC1_NI", "UC1_I", "UC6_NI", "UC6_I"],
+    groups={"UC1_NI": "UC1", "UC1_I": "UC1", "UC6_NI": "UC6", "UC6_I": "UC6"},
+    target_patch_size=32,
+)
+train_cell_centered("eval/broad_cells/", "results/cell_models/", encoder="resnet50")
+```
+
+`prepare_cell_sample(image, adata, output_dir, sample_id)` also accepts an HWC
+uint8 array (including lazy arrays) and AnnData with native `(x, y)` coordinates
+in `obsm['spatial']`, without SpatialData. Use `size_subset` and `seed` for
+reproducible per-sample subsampling. `n_folds` partitions all samples or patient
+groups, with each appearing in one test fold; the default holds each group out
+once. Existing outputs require `overwrite=True`, and existing split CSVs must
+be moved aside before rebuilding. After changing patches, use `overwrite=True`
+when training to regenerate embeddings.
+
+Training reuses GutDecoder's encoder and regression implementations, writes the
+standard `split*/model.pkl` bundles and `results_kfold.json`, and supports the
+existing inference workflow. It preserves expression values by default because
+the challenge targets are already normalized. For raw counts, explicitly set
+`library_size_normalize=True` and `normalize=True` as appropriate. Encoder weights
+follow the existing benchmark layout; `custom_encoder` accepts an initialized
+GutDecoder inference encoder for offline use. Tissue sections from one patient
+should always share a group when reporting patient-level generalization.

@@ -213,8 +213,10 @@ def embed_tiles(
             if key == 'imgs':
                 continue
             arr = np.array(val)
-            if arr.dtype.kind == 'U':  # unicode strings — h5py can't save these; encode to bytes
-                arr = np.array([v.encode() for v in val])
+            if arr.dtype.kind == 'U':
+                # Variable-length UTF-8 avoids truncating cell IDs or changing
+                # the HDF5 dtype when a later batch has longer barcodes.
+                arr = arr.astype(object)
             asset_dict[key] = arr
         save_hdf5(embedding_save_path,
                   asset_dict=asset_dict,
@@ -347,7 +349,8 @@ def _load_split_assets(train_df, test_df, args, bench_data_root, embedding_dir,
                 pass  # Alias assigned after concatenation to avoid a second copy.
 
             _raw_bc = assets.get("barcodes")
-            barcodes = _raw_bc.flatten().astype(str).tolist() if _raw_bc is not None else None
+            barcodes = [v.decode("utf-8") if isinstance(v, bytes) else str(v)
+                        for v in _raw_bc.flatten()] if _raw_bc is not None else None
 
             adata = load_adata(
                 expr_path,

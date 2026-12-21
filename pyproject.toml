@@ -54,6 +54,7 @@ dependencies = [
 [project.optional-dependencies]
 gpu = ["cupy", "cuml", "cucim"]
 test = ["pytest"]
+spatialdata = ["spatialdata"]
 
 # The repo root is the package itself, so map it explicitly.
 [tool.setuptools]
