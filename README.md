@@ -74,6 +74,41 @@ For models trained with slide-level embeddings, pass `slide_emb_dir` as well. To
 python -m gutdecoder.inference.spatial_plot --run_dir predictions/ --wsi_root slides/
 ```
 
+### Evaluate on paired H&E and Xenium data
+
+When held-out samples have both patches and measured expression, `evaluate` embeds the
+patches with the encoder the models were trained on and predicts with every split model. It then
+scores the predictions against the measured expression, normalised the way the training config
+normalised its targets. The input folder uses the benchmark dataset layout:
+`patches/<id>.h5` (with `barcode`) and `adata/<id>.h5ad` (obs names = patch barcodes). Both
+`reader/xenium_cells.py` and `utils/prepare_eval_data.py` write this layout.
+
+```bash
+python -m gutdecoder.inference.inference evaluate eval/data/XeniumPR6_cell run_<id>/XeniumPR1_cell/uni_v2 eval_out/ \
+  --embed-dir eval/ST_data_emb/XeniumPR6_cell/uni_v2
+```
+
+```python
+from gutdecoder.inference.inference import evaluate
+
+evaluate("eval/data/XeniumPR6_cell", "run_<id>/XeniumPR1_cell/uni_v2", "eval_out/")
+```
+
+The encoder defaults to the model folder's name and its weights to the training config's
+`weights_root`. Embeddings are cached in `--embed-dir` (default `<out_dir>/embeddings`) and reused
+unless `--overwrite` is given. `--sample-ids` limits the samples. `--log-normalize` /
+`--library-size-normalize` override the target normalisation. Outputs:
+
+| File | Contents |
+|---|---|
+| `results.json` | Ensemble (mean of split models) on all cells pooled; same schema as a benchmark split's `results.json` (per-gene Pearson/Spearman, means, L2 and R² quartiles) |
+| `results_kfold.json` | Each split model scored on the same data and merged as in the benchmark (`pearson_mean`/`pearson_std` across models, per-gene mean/std) |
+| `summary.json` | Pooled ensemble metrics, counts and settings |
+| `per_sample_results.csv`, `per_sample/<id>.json` | Ensemble metrics per sample |
+| `per_gene_results.csv` | Per-gene Pearson/Spearman pooled, per split model and per sample |
+| `adata/<id>.h5ad` | `X` = predictions, `layers['observed']`, `layers['pred_sd']`, input `obs` and `obsm['spatial']` |
+| `inference_dump.pkl` | `preds_all`, `targets_all`, sample IDs and barcodes, as in the benchmark |
+
 ### Pool annotated cells onto spots
 
 ```bash
@@ -98,7 +133,28 @@ xenium_data/XeniumPR1_cell/slide1/ROI1/
 ```
 
 Cells outside the H&E image, inside the `crop_100_um` exclusion regions, or with zero counts are
-dropped. The output can be passed straight to `create_benchmark_data_multislide` and the benchmark.
+dropped.
+
+For rows with a labelled h5ad in the `h5ad` column (for example the Baysor-segmented
+`fistula_480` samples), the labelled cells themselves become the observations. Their counts,
+their micron centroids (`x`/`y`, aligned to the H&E with the sample's alignment matrix) and
+their labels are all used. Counts come from the first integer-valued matrix among
+`layers['counts']`, `raw.X` and `X`, and the run stops if none of them holds counts. Totals are
+checked against `nCount_xenium` when that column is present. `--annotation-col` (default
+`CellAnnotation.Level0`) becomes `obs['cell_type']`, and the other `CellAnnotation*` /
+`Annotation_Level*` / `predicted.id` / `niche` columns are kept. `metrics.json` records
+`cell_source` and `counts_from`, and `spatial_plots/cell_type.png` shows the labels.
+
+A labelled h5ad that holds no expression matrix, only labels (for example the niche files with
+`cell_id`, `cell_centroid_x/y` and `niches`), still defines the cells and their labels. Their
+counts and centroids then come from Xenium's `cell_feature_matrix.h5` and `cells.parquet`,
+matched by `cell_id`. The distance between the labelled and Xenium centroids is saved in
+`obs['label_centroid_offset_um']`. When `--annotation-col` is missing from the file,
+`cell_type` falls back to `predicted.id`, `cell_type` or `niches`, in that order.
+
+`--cell-source xenium` instead keeps Xenium's own cells and copies the labels onto them. Cells
+are matched by ID when possible, otherwise by nearest centroid within `--max-label-dist-um`
+(default 5 µm). Unmatched cells keep NaN labels, or are removed with `--drop-unlabelled`. The output can be passed straight to `create_benchmark_data_multislide` and the benchmark.
 
 ```bash
 python -m gutdecoder.reader.xenium_cells XeniumPR1S1ROI1 XeniumPR1S1ROI2 --target-patch-size 32

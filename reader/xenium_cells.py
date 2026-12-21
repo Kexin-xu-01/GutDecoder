@@ -25,6 +25,7 @@ import argparse
 import json
 import math
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,9 @@ from gutdecoder.reader.sample_meta import SampleRow
 __all__ = [
     "read_xenium_experiment",
     "load_xenium_cells",
+    "read_cell_labels",
+    "attach_cell_labels",
+    "load_labelled_cells",
     "estimate_he_pixel_size",
     "SlideRegionArray",
     "open_he_image",
@@ -64,6 +68,9 @@ def read_xenium_experiment(path) -> dict:
     if "pixel_size" not in meta:
         raise KeyError(f"'pixel_size' missing from {path}")
     return meta
+
+
+_CONTROL_PATTERN = "Codeword|NegControl|BLANK|Intergenic|UnassignedCodeword|DeprecatedCodeword"
 
 
 def _decode(values) -> list[str]:
@@ -109,8 +116,7 @@ def load_xenium_cells(experiment_dir, alignment_csv=None, *,
     adata.obs_names = _decode(adata.obs_names)
     adata.var_names_make_unique()
     if drop_codeword:
-        adata = adata[:, ~adata.var_names.str.contains("Codeword|NegControl|BLANK|Intergenic",
-                                                       case=False)].copy()
+        adata = adata[:, ~adata.var_names.str.contains(_CONTROL_PATTERN, case=False)].copy()
 
     cells = pd.read_parquet(experiment_dir / cells_name)
     cells.index = pd.Index(_decode(cells["cell_id"]), name=None)
@@ -131,6 +137,209 @@ def load_xenium_cells(experiment_dir, alignment_csv=None, *,
     adata.obs["total_counts"] = np.asarray(adata.X.sum(axis=1)).ravel()
     adata.uns["xenium"] = {k: experiment[k] for k in _EXPERIMENT_KEYS
                            if k in experiment and isinstance(experiment[k], (str, int, float))}
+    return adata
+
+
+_ID_COLUMNS = ("cell_id", "cell", "index_safe")
+_LABEL_PATTERN = r"(CellAnnotation|Annotation_Level|predicted\.id|cell_type|niche)"
+
+
+def read_cell_labels(path, annotation_col: str = "CellAnnotation.Level0",
+                     label_cols=None) -> pd.DataFrame:
+    """Per-cell labels and micron centroids from a labelled h5ad (only ``.obs`` is read).
+
+    Returns a frame indexed like the h5ad with ``cell_type`` (from ``annotation_col``; falls back
+    to ``predicted.id`` / ``cell_type``), the other label columns (``label_cols``, default every
+    column starting with CellAnnotation / Annotation_Level / predicted.id / niche),
+    ``label_x``/``label_y`` (microns) and any cell-ID columns.
+    """
+    import anndata as ad
+
+    labelled = ad.read_h5ad(path, backed="r")
+    try:
+        obs = labelled.obs.copy()
+    finally:
+        labelled.file.close()
+    return _label_frame(obs, annotation_col, label_cols, path)
+
+
+def _label_frame(obs: pd.DataFrame, annotation_col, label_cols, path) -> pd.DataFrame:
+    from gutdecoder.reader.h5ad_reader import pick_spatial_xy_columns
+
+    if label_cols is None:
+        label_cols = [c for c in obs.columns if re.search(_LABEL_PATTERN, str(c), flags=re.IGNORECASE)]
+    source = next((c for c in (annotation_col, "predicted.id", "cell_type", "niches", "niche", *label_cols)
+                   if c and c in obs.columns), None)
+    if source is None:
+        raise KeyError(f"{path}: no '{annotation_col}' or other annotation column in obs")
+    if source != annotation_col:
+        logger.warning(f"{Path(str(path)).name}: '{annotation_col}' not found; using '{source}' as cell_type")
+    x_col, y_col = pick_spatial_xy_columns(obs)
+    out = pd.DataFrame(index=pd.Index(_decode(obs.index)))
+    out["cell_type"] = obs[source].astype(str).where(obs[source].notna()).to_numpy()
+    for col in label_cols:
+        if col != "cell_type" and col in obs.columns:
+            out[col] = obs[col].astype(str).where(obs[col].notna()).to_numpy()
+    out["label_x"] = obs[x_col].to_numpy(dtype=float)
+    out["label_y"] = obs[y_col].to_numpy(dtype=float)
+    for col in _ID_COLUMNS:
+        if col in obs.columns:
+            out[f"_id_{col}"] = _decode(obs[col])
+    out.attrs["annotation_col"] = source
+    return out
+
+
+def attach_cell_labels(adata, labels: pd.DataFrame, *, max_dist_um: float = 5.0,
+                       match: str = "auto", min_id_overlap: float = 0.5) -> dict:
+    """Copy label columns from ``labels`` (see ``read_cell_labels``) onto Xenium cells in place.
+
+    ``match='id'`` pairs cells by ID (h5ad index or its cell_id / cell / index_safe column);
+    ``'nearest'`` takes the nearest labelled centroid within ``max_dist_um`` microns, for labels
+    from another segmentation (e.g. Baysor). ``'auto'`` uses IDs when at least
+    ``min_id_overlap`` of labelled cells are found among ``adata.obs_names``, else nearest.
+    Unmatched cells get NaN. Returns a summary dict.
+    """
+    label_cols = [c for c in labels.columns if c not in ("label_x", "label_y") and not c.startswith("_id_")]
+    method, matched = None, None
+    if match in ("auto", "id"):
+        obs_names = pd.Index(adata.obs_names)
+        candidates = [pd.Index(labels.index)] + [pd.Index(labels[c]) for c in labels.columns if c.startswith("_id_")]
+        best = max(candidates, key=lambda ids: ids.isin(obs_names).mean())
+        overlap = float(best.isin(obs_names).mean()) if len(best) else 0.0
+        if match == "id" or overlap >= min_id_overlap:
+            if not best.is_unique:
+                raise ValueError("Labelled cell IDs are not unique")
+            pos = best.get_indexer(obs_names)
+            method, matched = "id", pos
+    if method is None:
+        if match not in ("auto", "nearest"):
+            raise ValueError(f"Unknown match mode: {match!r}")
+        from scipy.spatial import cKDTree
+        tree = cKDTree(labels[["label_x", "label_y"]].to_numpy())
+        dist, pos = tree.query(adata.obs[["x_centroid", "y_centroid"]].to_numpy(dtype=float),
+                               distance_upper_bound=max_dist_um)
+        pos = np.where(np.isfinite(dist), pos, -1)
+        adata.obs["label_match_dist_um"] = np.where(pos >= 0, dist, np.nan)
+        method, matched = "nearest", pos
+    ok = matched >= 0
+    for col in label_cols:
+        values = np.full(adata.n_obs, np.nan, dtype=object)
+        values[ok] = labels[col].to_numpy(dtype=object)[matched[ok]]
+        adata.obs[col] = pd.Categorical(values)
+    summary = {"label_match_method": method, "n_labelled_cells": int(ok.sum()),
+               "frac_labelled_cells": float(ok.mean()) if len(ok) else 0.0,
+               "label_annotation_col": labels.attrs.get("annotation_col"),
+               "label_columns": label_cols}
+    if method == "nearest":
+        summary["label_max_dist_um"] = float(max_dist_um)
+    return summary
+
+
+def _is_count_matrix(matrix) -> bool:
+    import scipy.sparse as sp
+    values = matrix.data if sp.issparse(matrix) else np.asarray(matrix)
+    values = np.asarray(values).ravel()[:5_000_000]
+    return values.size == 0 or (np.all(values >= 0) and np.all(np.mod(values, 1) == 0))
+
+
+def load_labelled_cells(path, experiment_dir, alignment_csv=None, *,
+                        annotation_col: str = "CellAnnotation.Level0", label_cols=None,
+                        drop_codeword: bool = True, counts_tolerance: float = 0.01):
+    """Use the cells of a labelled h5ad (e.g. Baysor segmentation) as the observations.
+
+    Raw counts are taken from the first integer-valued matrix among ``layers['counts']``,
+    ``raw.X`` and ``X``; a ValueError is raised if none is (normalised data would be
+    re-normalised by the benchmark). When ``obs['nCount_xenium']`` exists, per-cell totals are
+    checked against it. Centroids (microns, e.g. obs ``x``/``y``) are aligned to the H&E with the
+    experiment's pixel size and alignment matrix. Returns AnnData in the same form as
+    ``load_xenium_cells`` plus ``cell_type`` and the other annotation columns.
+    """
+    import anndata as ad
+    import scipy.sparse as sp
+
+    experiment = read_xenium_experiment(experiment_dir)
+    src = ad.read_h5ad(path)
+    if src.X is None or src.n_vars == 0:
+        return _labelled_cells_with_xenium_counts(src, path, experiment_dir, alignment_csv,
+                                                  annotation_col, label_cols)
+    candidates = []
+    if "counts" in src.layers:
+        candidates.append(("layers['counts']", src.layers["counts"], src.var_names))
+    if src.raw is not None:
+        candidates.append(("raw.X", src.raw.X, src.raw.var_names))
+    candidates.append(("X", src.X, src.var_names))
+    chosen = next(((n, m, v) for n, m, v in candidates if _is_count_matrix(m)), None)
+    if chosen is None:
+        raise ValueError(f"{path}: none of {[n for n, _, _ in candidates]} holds integer counts")
+    source_name, matrix, var_names = chosen
+    matrix = sp.csr_matrix(matrix, dtype=np.float32)
+    totals_all = np.asarray(matrix.sum(axis=1)).ravel()
+    if "nCount_xenium" in src.obs.columns:
+        expected = src.obs["nCount_xenium"].to_numpy(dtype=float)
+        bad = np.abs(totals_all - expected) > np.maximum(1.0, counts_tolerance * expected)
+        if bad.mean() > counts_tolerance:
+            logger.warning(f"{Path(path).name}: {source_name} totals differ from nCount_xenium in "
+                           f"{bad.mean():.1%} of cells; check that it holds raw counts")
+
+    obs = src.obs.copy()
+    obs.index = pd.Index(_decode(obs.index))
+    if not obs.index.is_unique:
+        raise ValueError(f"{path}: cell IDs (obs index) are not unique")
+    labels = _label_frame(obs, annotation_col, label_cols, path)
+    adata = ad.AnnData(X=matrix, obs=obs, var=pd.DataFrame(index=pd.Index(_decode(var_names))))
+    adata.var_names_make_unique()
+    if drop_codeword:
+        adata = adata[:, ~adata.var_names.str.contains(_CONTROL_PATTERN, case=False)].copy()
+    for col in [c for c in labels.columns if not c.startswith("_id_") and c not in ("label_x", "label_y")]:
+        adata.obs[col] = pd.Categorical(labels[col].to_numpy(dtype=object))
+    adata.obs["x_centroid"] = labels["label_x"].to_numpy()
+    adata.obs["y_centroid"] = labels["label_y"].to_numpy()
+    he_xy = _to_he_pixels(adata.obs[["x_centroid", "y_centroid"]].to_numpy(dtype=float),
+                          alignment_csv, experiment["pixel_size"])
+    adata.obs["he_x"], adata.obs["he_y"] = he_xy[:, 0], he_xy[:, 1]
+    adata.obsm["spatial"] = he_xy
+    adata.obs["total_counts"] = np.asarray(adata.X.sum(axis=1)).ravel()
+    adata.uns["xenium"] = {k: experiment[k] for k in _EXPERIMENT_KEYS
+                           if k in experiment and isinstance(experiment[k], (str, int, float))}
+    adata.uns["cell_source"] = {"labels_h5ad": str(path), "counts_from": source_name,
+                                "annotation_col": labels.attrs.get("annotation_col")}
+    return adata
+
+
+def _labelled_cells_with_xenium_counts(src, path, experiment_dir, alignment_csv, annotation_col,
+                                       label_cols, min_id_overlap: float = 0.5, max_median_dist_um: float = 5.0):
+    """Labelled h5ad without expression (labels only): its cells, Xenium counts by cell ID."""
+    obs = src.obs.copy()
+    obs.index = pd.Index(_decode(obs.index))
+    labels = _label_frame(obs, annotation_col, label_cols, path)
+    source_col = labels.attrs.get("annotation_col")
+    xenium = load_xenium_cells(experiment_dir, alignment_csv)
+    candidates = [pd.Index(labels.index)] + [pd.Index(labels[c]) for c in labels.columns if c.startswith("_id_")]
+    ids = max(candidates, key=lambda c: c.isin(xenium.obs_names).mean())
+    found = ids.isin(xenium.obs_names)
+    if found.mean() < min_id_overlap:
+        raise ValueError(f"{path} has no expression matrix and only {found.mean():.1%} of its cell IDs "
+                         f"are in {experiment_dir}/cell_feature_matrix.h5; wrong experiment folder?")
+    if not ids.is_unique:
+        raise ValueError(f"{path}: cell IDs are not unique")
+    if (~found).any():
+        logger.warning(f"{Path(path).name}: {int((~found).sum())} labelled cells absent from the Xenium matrix; dropped")
+    labels, ids = labels[found], ids[found]
+    adata = xenium[ids].copy()
+    adata.obs_names = ids
+    for col in [c for c in labels.columns if not c.startswith("_id_") and c not in ("label_x", "label_y")]:
+        adata.obs[col] = pd.Categorical(labels[col].to_numpy(dtype=object))
+    # The labelled centroids should coincide with Xenium's (both microns); a large offset means
+    # different units or a different experiment.
+    dist = np.hypot(labels["label_x"].to_numpy() - adata.obs["x_centroid"].to_numpy(),
+                    labels["label_y"].to_numpy() - adata.obs["y_centroid"].to_numpy())
+    median = float(np.nanmedian(dist)) if len(dist) else float("nan")
+    adata.obs["label_centroid_offset_um"] = dist
+    if not median <= max_median_dist_um:
+        logger.warning(f"{Path(path).name}: labelled centroids are a median {median:.1f} um from Xenium's; "
+                       "check that they refer to the same cells")
+    adata.uns["cell_source"] = {"labels_h5ad": str(path), "counts_from": "cell_feature_matrix.h5 (by cell_id)",
+                                "annotation_col": source_col, "median_centroid_offset_um": median}
     return adata
 
 
@@ -222,6 +431,13 @@ def build_xenium_cell_sample(
     plot: bool = True,
     overwrite: bool = False,
     extra_meta: dict | None = None,
+    labels_h5ad=None,
+    annotation_col: str = "CellAnnotation.Level0",
+    label_cols=None,
+    label_match: str = "auto",
+    max_label_dist_um: float = 5.0,
+    drop_unlabelled: bool = False,
+    cell_source: str = "labelled",
 ) -> dict:
     """Write one cell-level HEST sample folder from a Xenium experiment and its H&E image.
 
@@ -241,7 +457,18 @@ def build_xenium_cell_sample(
     he_pixel_size : H&E microns per pixel; estimated from the alignment when None.
     min_counts : drop cells with fewer total counts (zero-count cells break library-size
         normalisation in the benchmark).
+    labels_h5ad : optional labelled h5ad (e.g. the sheet's ``h5ad`` column). Its
+        ``annotation_col`` becomes ``obs['cell_type']``; other annotation columns are copied
+        too. Cells are matched by ID, or by nearest centroid within ``max_label_dist_um`` when
+        the labels come from another segmentation (see ``attach_cell_labels``). Unmatched cells
+        keep NaN labels unless ``drop_unlabelled``.
+    cell_source : with ``labels_h5ad``, ``'labelled'`` (default) uses the labelled cells
+        themselves (their segmentation, counts and centroids; see ``load_labelled_cells``);
+        ``'xenium'`` keeps Xenium's cells and transfers labels onto them.
     """
+    if cell_source not in ("labelled", "xenium"):
+        raise ValueError("cell_source must be 'labelled' or 'xenium'")
+    use_labelled = labels_h5ad is not None and cell_source == "labelled"
     out_dir = Path(out_dir)
     name = name or out_dir.name
     adata_path, patch_path = out_dir / "aligned_adata.h5ad", out_dir / "patches" / f"{name}.h5"
@@ -249,7 +476,11 @@ def build_xenium_cell_sample(
         raise FileExistsError(f"{out_dir} already holds a sample; use overwrite=True to replace it")
 
     experiment = read_xenium_experiment(experiment_dir)
-    adata = load_xenium_cells(experiment_dir, alignment_csv)
+    if use_labelled:
+        adata = load_labelled_cells(labels_h5ad, experiment_dir, alignment_csv,
+                                    annotation_col=annotation_col, label_cols=label_cols)
+    else:
+        adata = load_xenium_cells(experiment_dir, alignment_csv)
     n_loaded = adata.n_obs
     image = open_he_image(img_path)
     try:
@@ -263,6 +494,30 @@ def build_xenium_cell_sample(
             adata.obs.loc[inside, ["x_centroid", "y_centroid"]].to_numpy(), adata.obsm["spatial"][inside])
         adata = adata[inside].copy()
         n_inside = adata.n_obs
+
+        label_summary = {"cell_source": "labelled" if use_labelled else "xenium"}
+        if use_labelled:
+            label_summary.update({
+                "labels_h5ad": str(labels_h5ad),
+                "counts_from": adata.uns["cell_source"]["counts_from"],
+                "label_annotation_col": adata.uns["cell_source"]["annotation_col"],
+                "n_labelled_cells": int(adata.obs["cell_type"].notna().sum()),
+            })
+            if "median_centroid_offset_um" in adata.uns["cell_source"]:
+                label_summary["median_centroid_offset_um"] = adata.uns["cell_source"]["median_centroid_offset_um"]
+            if drop_unlabelled:
+                adata = adata[adata.obs["cell_type"].notna().to_numpy()].copy()
+        elif labels_h5ad is not None:
+            labels = read_cell_labels(labels_h5ad, annotation_col=annotation_col, label_cols=label_cols)
+            label_summary.update(attach_cell_labels(adata, labels, max_dist_um=max_label_dist_um,
+                                                    match=label_match))
+            label_summary["labels_h5ad"] = str(labels_h5ad)
+            logger.info(f"{name}: labelled {label_summary['n_labelled_cells']} / {adata.n_obs} cells "
+                        f"by {label_summary['label_match_method']} from {Path(labels_h5ad).name}")
+            if label_summary["n_labelled_cells"] == 0:
+                raise ValueError(f"No cells matched labels in {labels_h5ad}; check IDs, units or max_label_dist_um")
+            if drop_unlabelled:
+                adata = adata[adata.obs["cell_type"].notna().to_numpy()].copy()
 
         rules = _parse_rules(rules) if rules is not None else []
         if rules:
@@ -299,6 +554,8 @@ def build_xenium_cell_sample(
             "patch_size_native_px": int(native_size),
             "patch_pixel_size_um": float(target_pixel_size) if target_pixel_size else mpp,
             "exclusion_rules": rules,
+            "has_cell_labels": labels_h5ad is not None,
+            **label_summary,
             "experiment_path": str(Path(experiment_dir)),
             "img_path": str(Path(img_path)),
             "alignment_path": str(alignment_csv) if alignment_csv else None,
@@ -338,6 +595,10 @@ def build_xenium_cell_sample(
             plot_dir.mkdir(exist_ok=True)
             plot_path = fast_spatial(adata, color="total_counts", save=plot_dir / "cells.png",
                                      point_size=0.5, max_cells=200_000)
+            if "cell_type" in adata.obs:
+                labelled = adata[adata.obs["cell_type"].notna().to_numpy()]
+                fast_spatial(labelled, color="cell_type", save=plot_dir / "cell_type.png",
+                             point_size=0.5, max_cells=200_000)
         except Exception as exc:  # a plot must never fail a finished sample
             logger.warning(f"{name}: spatial plot failed: {exc}")
 
@@ -361,7 +622,7 @@ def _resolve(base, value) -> Path:
 def xenium_row_paths(row, *, output_root=XENIUM_DATA_ROOT, prefix: str = "Xenium", suffix: str = "_cell",
                      experiment_col: str = "directory", img_dir_col: str = "Directory",
                      image_col: str = "PostHnE", alignment_col: str = "alignment",
-                     crop_col: str = "crop_100_um") -> dict:
+                     crop_col: str = "crop_100_um", h5ad_col: str | None = "h5ad") -> dict:
     """Inputs and HEST output folder for one row of ``xenium_directory.xlsx``.
 
     Raises ValueError naming the missing column when the row cannot be processed.
@@ -381,6 +642,7 @@ def xenium_row_paths(row, *, output_root=XENIUM_DATA_ROOT, prefix: str = "Xenium
         "img_path": _resolve(img_dir, image),
         "alignment_csv": _resolve(img_dir, alignment),
         "rules": _cell(row, crop_col),
+        "labels_h5ad": Path(str(_cell(row, h5ad_col)).strip()) if _cell(row, h5ad_col) is not None else None,
         "out_dir": out_dir,
         "name": out_dir.name,
     }
@@ -421,7 +683,7 @@ def process_xenium_directory(excel_path=XENIUM_DIRECTORY_XLSX, sample_ids=None, 
             records.append(build_xenium_cell_sample(
                 paths["experiment_dir"], paths["img_path"], out_dir,
                 alignment_csv=paths["alignment_csv"], name=paths["name"], sample_id=paths["sample_id"],
-                rules=paths["rules"], overwrite=overwrite, **build_kwargs))
+                rules=paths["rules"], labels_h5ad=paths["labels_h5ad"], overwrite=overwrite, **build_kwargs))
         except Exception as exc:
             logger.error(f"{label}: {type(exc).__name__}: {exc}")
             failures.append(f"{label}: {type(exc).__name__}: {exc}")
@@ -444,10 +706,22 @@ def main(argv=None):
     parser.add_argument("--no-plot", action="store_true")
     parser.add_argument("--no-link-image", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--h5ad-col", default="h5ad",
+                        help="Sheet column with the labelled h5ad; rows without one are unlabelled")
+    parser.add_argument("--annotation-col", default="CellAnnotation.Level0",
+                        help="Labelled obs column stored as obs['cell_type']")
+    parser.add_argument("--cell-source", choices=["labelled", "xenium"], default="labelled",
+                        help="For rows with an h5ad: use its cells (default) or Xenium's cells with transferred labels")
+    parser.add_argument("--label-match", choices=["auto", "id", "nearest"], default="auto")
+    parser.add_argument("--max-label-dist-um", type=float, default=5.0)
+    parser.add_argument("--drop-unlabelled", action="store_true",
+                        help="In labelled samples, keep only cells that received a label")
     args = parser.parse_args(argv)
     return process_xenium_directory(
         args.excel_path, args.sample_ids or None, output_root=args.output_root, prefix=args.prefix,
-        suffix=args.suffix, overwrite=args.overwrite, target_patch_size=args.target_patch_size,
+        suffix=args.suffix, overwrite=args.overwrite, column_kwargs={"h5ad_col": args.h5ad_col},
+        annotation_col=args.annotation_col, label_match=args.label_match, cell_source=args.cell_source,
+        max_label_dist_um=args.max_label_dist_um, drop_unlabelled=args.drop_unlabelled, target_patch_size=args.target_patch_size,
         target_pixel_size=args.target_pixel_size, min_counts=args.min_counts,
         plot=not args.no_plot, link_image=not args.no_link_image)
 
