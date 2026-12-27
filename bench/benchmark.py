@@ -34,8 +34,8 @@ from gutdecoder.bench.st_dataset import load_adata
 from gutdecoder.bench.trainer import train_test_reg
 from gutdecoder.reader.patch_storage import CoordsPatchDataset, has_images
 from gutdecoder.utils.workflow_config import coerce_bool
-from hest.bench.utils.file_utils import (read_assets_from_h5, save_hdf5,
-                                         save_pkl)
+from gutdecoder.utils.inference_dump import TARGETS_DIRNAME, save_inference_dump
+from hest.bench.utils.file_utils import read_assets_from_h5, save_hdf5
 from hest.bench.utils.utils import merge_dict, get_current_time
 
 def _parse_args(argv=None):
@@ -132,7 +132,8 @@ def benchmark_grid(args, device, model_names, datasets: List[str], save_dir, sli
             logger.info(f'HESTBench task: {dataset}, Encoder: {model_name}')
             exp_save_dir = os.path.join(save_dir, dataset, model_name)
             os.makedirs(exp_save_dir, exist_ok=True)
-            enc_results = predict_folds(args, exp_save_dir, model_name, dataset, device, bench_data_root, slide_emb_root, fusion, custom_encoder)
+            enc_results = predict_folds(args, exp_save_dir, model_name, dataset, device, bench_data_root, slide_emb_root, fusion, custom_encoder,
+                                        targets_dir=os.path.join(save_dir, dataset, TARGETS_DIRNAME))
             
             enc_perfs.append({
                 'encoder_name': model_name,
@@ -476,6 +477,7 @@ def predict_single_split(
     slide_emb_root=None,
     fusion="concat",
     *,
+    targets_dir=None,
     _legacy_fusion_schema=False,
 ):
     """
@@ -503,6 +505,10 @@ def predict_single_split(
 
     fusion : str
         Currently only "concat".
+
+    targets_dir : str or None
+        Folder for the true values, shared by all encoders of a dataset. If None they are saved
+        inside inference_dump.pkl. Read dumps with gutdecoder.utils.inference_dump.load_inference_dump.
     """
 
     use_slide_embedding = slide_emb_root is not None
@@ -616,7 +622,7 @@ def predict_single_split(
     with open(os.path.join(save_dir, "summary.json"), "w") as f:
         json.dump(probe_summary, f, sort_keys=True, indent=4)
 
-    save_pkl(os.path.join(save_dir, "inference_dump.pkl"), linprobe_dump)
+    save_inference_dump(os.path.join(save_dir, "inference_dump.pkl"), linprobe_dump, targets_dir)
     from gutdecoder.utils.provenance import write_manifest
     write_manifest(Path(save_dir) / "benchmark_manifest.json", config_dict,
                    [train_split, test_split, Path(bench_data_root) / gene_list])
@@ -624,7 +630,7 @@ def predict_single_split(
     return probe_results
 
         
-def predict_folds(args, exp_save_dir, model_name, dataset_name, device, bench_data_root, slide_emb_root,fusion, custom_encoder):
+def predict_folds(args, exp_save_dir, model_name, dataset_name, device, bench_data_root, slide_emb_root,fusion, custom_encoder, targets_dir=None):
     """ Predict all folds for a given model """
     split_dir = os.path.join(bench_data_root, 'splits')
     #if not os.path.exists(split_dir):
@@ -641,7 +647,7 @@ def predict_folds(args, exp_save_dir, model_name, dataset_name, device, bench_da
         os.makedirs(kfold_save_dir, exist_ok=True)
         extract_tiles = True if i == 0 else False
         linprobe_results = predict_single_split(train_split, test_split, args, kfold_save_dir, dataset_name, model_name, device=device, bench_data_root=bench_data_root, custom_encoder=custom_encoder, extract_tiles=extract_tiles,
-                                                slide_emb_root = slide_emb_root, fusion=fusion)
+                                                slide_emb_root = slide_emb_root, fusion=fusion, targets_dir=targets_dir)
         libprobe_results_arr.append(linprobe_results)
         
         

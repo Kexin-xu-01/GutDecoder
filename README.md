@@ -109,6 +109,11 @@ unless `--overwrite` is given. `--sample-ids` limits the samples. `--log-normali
 | `adata/<id>.h5ad` | `X` = predictions, `layers['observed']`, `layers['pred_sd']`, input `obs` and `obsm['spatial']` |
 | `inference_dump.pkl` | `preds_all`, `targets_all`, sample IDs and barcodes, as in the benchmark |
 
+Benchmark runs store the true values once per dataset, in `<run>/<dataset>/_targets/`, instead of in
+every encoder's `inference_dump.pkl`. Read dumps with
+`gutdecoder.utils.inference_dump.load_inference_dump(path)`, which returns `targets_all` for old and new
+dumps alike. Convert old runs with `python -m gutdecoder.utils.inference_dump <run_dir> --apply`.
+
 ### Pool annotated cells onto spots
 
 ```bash

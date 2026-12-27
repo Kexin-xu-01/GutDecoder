@@ -111,3 +111,43 @@ def test_config_file_rejects_conflicting_normalize_keys(tmp_path):
 
     with pytest.raises(ValueError, match="both log_normalize"):
         _resolve_args(Namespace(config=str(config)), {})
+
+
+def test_encoders_of_a_dataset_share_true_values(tmp_path, monkeypatch):
+    import pickle
+
+    from gutdecoder.bench import benchmark as module
+    from gutdecoder.utils.inference_dump import load_inference_dump
+
+    splits = tmp_path / "data" / "ds" / "splits"
+    splits.mkdir(parents=True)
+    for name in ("train_0.csv", "test_0.csv", "train_1.csv", "test_1.csv"):
+        (splits / name).write_text("sample_id,patches_path,expr_path\n")
+    (splits.parent / "genes.json").write_text('{"genes": ["a", "b"]}')
+    y_test = np.random.default_rng(1).normal(size=(10, 2))
+
+    def split_assets(*args, **kwargs):
+        rng = np.random.default_rng()  # embeddings differ between encoders, true values do not
+        return ({"train": {"embeddings": rng.normal(size=(20, 4)), "adata": rng.normal(size=(20, 2))},
+                 "test": {"embeddings": rng.normal(size=(10, 4)), "adata": y_test.copy()}},
+                ["s1"], [[str(i) for i in range(10)]])
+
+    monkeypatch.setattr(module, "_load_split_assets", split_assets)
+    monkeypatch.setattr(module, "get_path", str)
+    args = Namespace(**asdict(BenchmarkConfig()))
+    args.bench_data_root, args.embed_dataroot = str(tmp_path / "data"), str(tmp_path / "embeddings")
+    args.gene_list, args.dimreduce, args.method, args.alpha = "genes.json", None, "ridge", 1.0
+    run = tmp_path / "run"
+
+    module.benchmark_grid(args, "cpu", ["enc1", "enc2"], ["ds"], str(run), None, "concat")
+
+    assert len(list((run / "ds" / "_targets").iterdir())) == 1
+    predictions = []
+    for encoder in ("enc1", "enc2"):
+        path = run / "ds" / encoder / "split0" / "inference_dump.pkl"
+        assert "targets_all" not in pickle.loads(path.read_bytes())
+        dump = load_inference_dump(path)
+        np.testing.assert_array_equal(dump["targets_all"], y_test)
+        assert dump["test_sample_ids"] == ["s1"]
+        predictions.append(dump["preds_all"])
+    assert not np.array_equal(*predictions)

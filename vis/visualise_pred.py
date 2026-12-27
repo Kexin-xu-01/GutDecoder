@@ -17,6 +17,7 @@ from scipy.stats import pearsonr
 from scipy.sparse import issparse
 
 from gutdecoder.vis.plot import extract_best_model_gene_corrs, get_test_splits
+from gutdecoder.utils.inference_dump import load_inference_dump
 from gutdecoder.utils.metrics import compute_metrics
 from gutdecoder.config import RESULTS_ROOT as RUN_ROOT, DATA_ROOT
 from loguru import logger
@@ -37,7 +38,7 @@ def load_best_model_inference(run, root_dir=RUN_ROOT):
             inference_dumps: dict mapping split names (e.g., 'split1') to loaded pickle objects
             gene_list_name: name of the gene list used for this run
     """
-    import os, json, pickle
+    import os, json
 
     run_path = os.path.join(root_dir, run)
     dataset_results_path = os.path.join(run_path, "dataset_results.json")
@@ -94,8 +95,7 @@ def load_best_model_inference(run, root_dir=RUN_ROOT):
         if os.path.isdir(split_path):
             inference_file = os.path.join(split_path, "inference_dump.pkl")
             if os.path.isfile(inference_file):
-                with open(inference_file, "rb") as f:
-                    inference_dumps[split_name] = pickle.load(f)
+                inference_dumps[split_name] = load_inference_dump(inference_file)
                 logger.info(f"Loaded inference_dump.pkl from {split_name}")
             else:
                 logger.info(f"No inference_dump.pkl found in {split_name}")

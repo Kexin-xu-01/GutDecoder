@@ -319,10 +319,13 @@ def return_qc(
     patch_subdir: str = "patches",
     patch_h5_name: str = "patches.h5",
     round_decimals: int = 3,
+    reuse_existing: bool = False,
 ):
     """
     Scan `root` (a slide directory) for sample subfolders containing aligned_adata.h5ad and patches/,
     infer in-tissue spots using patch barcodes (preferred), and return QC summary.
+
+    Only ``.obs`` of each h5ad is read (backed mode); the expression matrix stays on disk.
 
     Args:
         root: str or Path to slide directory containing sample subfolders.
@@ -330,6 +333,8 @@ def return_qc(
         patch_subdir: name of the folder with patch files under each sample (default 'patches')
         patch_h5_name: name of patch h5 (default 'patches.h5')
         round_decimals: how many decimals to round means to (default 3)
+        reuse_existing: reuse a sample's row from the existing ``save_csv`` table when that table
+            is newer than the sample's h5ad and patch files; other samples are computed.
 
     Returns:
         pandas.DataFrame with columns:
@@ -346,6 +351,21 @@ def return_qc(
 
     def safe_mean(series):
         return round(float(pd.Series(series).mean()), round_decimals)
+
+    csv_path = None
+    if save_csv:
+        csv_path = Path(save_csv) if Path(save_csv).is_absolute() else (root / save_csv)
+    cached, cache_mtime = {}, None
+    if reuse_existing and csv_path is not None and csv_path.is_file():
+        try:
+            old = pd.read_csv(csv_path)
+            old["sample_id"] = old["sample_id"].astype(str)
+            cached = {r["sample_id"]: r for r in old.to_dict("records")}
+            cache_mtime = csv_path.stat().st_mtime
+        except Exception as exc:  # unreadable table: recompute everything
+            logger.warning(f"Could not reuse {csv_path} ({type(exc).__name__}: {exc}); recomputing")
+    n_reused = 0
+
     for sample_dir in sorted(root.iterdir()):
         if not sample_dir.is_dir():
             continue
@@ -366,12 +386,24 @@ def return_qc(
             continue
 
         sample_id = sample_dir.name
-        adata = sc.read_h5ad(adata_file)
+        patches_dir = sample_dir / patch_subdir
 
-        obs = adata.obs
+        if sample_id in cached:
+            inputs = [adata_file] + (sorted(patches_dir.glob("*.h5")) if patches_dir.is_dir() else [])
+            if all(f.stat().st_mtime <= cache_mtime for f in inputs):
+                results.append(cached[sample_id])
+                n_reused += 1
+                continue
+
+        import anndata as ad
+        backed = ad.read_h5ad(adata_file, backed="r")  # loads obs; X stays on disk
+        try:
+            obs = backed.obs.copy()
+            n_obs_total = int(backed.n_obs)
+        finally:
+            backed.file.close()
 
         # collect patch barcodes (fast, exact linking). look under sample_dir/patches/*.h5
-        patches_dir = sample_dir / patch_subdir
         barcodes_in_patches = []
         if patches_dir.exists() and patches_dir.is_dir():
             # prefer reading a single 'patches.h5' if it exists, else read all .h5 files
@@ -388,9 +420,8 @@ def return_qc(
         used_patch_barcodes = False
         if len(barcode_set) > 0:
             used_patch_barcodes = True
-            # ensure adata.obs.index are strings
-            adata_idx = adata.obs.index.astype(str).to_numpy()
-            in_tissue_mask = np.array([ (s in barcode_set) for s in adata_idx ], dtype=bool)
+            # ensure obs index entries are strings
+            in_tissue_mask = obs.index.astype(str).isin(barcode_set)
         else:
             # fallback: if adata.obs has in_tissue column, use it; else None
             if "in_tissue" in obs.columns:
@@ -401,7 +432,7 @@ def return_qc(
         # compute summary metrics (all spots)
         summary = {
             "sample_id": sample_id,
-            "n_obs": int(adata.n_obs),
+            "n_obs": n_obs_total,
             "inferred_in_tissue_from_patch_barcodes": bool(used_patch_barcodes),
         }
 
@@ -432,12 +463,18 @@ def return_qc(
 
         results.append(summary)
 
-    df = pd.DataFrame(results).sort_values("sample_id").reset_index(drop=True)
+    df = pd.DataFrame(results)
+    if not df.empty:
+        df = df.sort_values("sample_id").reset_index(drop=True)
+    if reuse_existing:
+        logger.info(f"{root}: {n_reused} sample(s) reused from {csv_path}, {len(results) - n_reused} computed")
 
-    if save_csv:
-        out = Path(save_csv) if Path(save_csv).is_absolute() else (root / save_csv)
-        df.to_csv(out, index=False)
-        logger.info(f"Saved summary to {out}")
+    if csv_path is not None:
+        if reuse_existing and n_reused == len(results) and csv_path.is_file():
+            pass  # nothing new; keep the table (and its timestamp) as it is
+        else:
+            df.to_csv(csv_path, index=False)
+            logger.info(f"Saved summary to {csv_path}")
 
     return df
 
@@ -451,6 +488,7 @@ def add_qc_from_all_runs(
     save_csv_name: Optional[str] = "qc_summary.csv",
     update_existing: bool = True,
     verbose: bool = True,
+    reuse_existing: bool = False,
 ) -> Dict[str, Any]:
     """
     Scan both xenium_root and visium_root for run folders exactly matching:
@@ -460,7 +498,8 @@ def add_qc_from_all_runs(
 
     For each run:
         - process slide1 and slide2
-        - call qc_func on slide path
+        - call qc_func on slide path (with ``reuse_existing``, rows of an up-to-date
+          ``save_csv_name`` table in the slide folder are reused instead of recomputed)
         - prefix sample_id with RunNameS{slide_idx}
         - merge QC columns into metadata
 
@@ -530,10 +569,11 @@ def add_qc_from_all_runs(
                 logger.info(f"{run_name} - {slide_name}")
 
             try:
+                qc_kwargs = {"reuse_existing": True} if reuse_existing else {}
                 if save_csv_name:
-                    df_qc = qc_func(str(slide_path), save_csv=save_csv_name)
+                    df_qc = qc_func(str(slide_path), save_csv=save_csv_name, **qc_kwargs)
                 else:
-                    df_qc = qc_func(str(slide_path))
+                    df_qc = qc_func(str(slide_path), **qc_kwargs)
             except Exception as e:
                 failures.append(f"{slide_path}: {type(e).__name__}: {e}")
                 continue

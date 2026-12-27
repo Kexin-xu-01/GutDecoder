@@ -63,9 +63,14 @@ def load_xenium_dataset(
     nucleus_bound_name: str = "nucleus_boundaries.parquet",
     cell_bound_name: str = "cell_boundaries.parquet",
     dapi_relpath: str = "morphology_focus/morphology_focus_0000.ome.tif",
-    spot_size_um=100
+    spot_size_um=100,
+    load_cells: bool = False,
 ):
     """Load Xenium data via XeniumReader with the given experiment stem and asset names.
+
+    load_cells=False skips HEST's cell table: it covers the whole slide, not the ROI, its
+    he_x/he_y are not aligned to the H&E, and st.save() writes it as aligned_cells.h5ad in every
+    ROI folder. Labelled cells attached with update_st_with_filtered_and_labelled are still saved.
 
     Returns
     -------
@@ -82,7 +87,7 @@ def load_xenium_dataset(
         alignment_file_path=str(alignment_csv),
         feature_matrix_path=exp_stem / feature_matrix_name,
         transcripts_path=exp_stem / transcripts_name,
-        cells_path=exp_stem / cells_name,
+        cells_path=exp_stem / cells_name if load_cells else None,
         nucleus_bound_path=exp_stem / nucleus_bound_name,
         cell_bound_path=exp_stem / cell_bound_name,
         dapi_path=exp_stem / dapi_relpath,
