@@ -170,3 +170,53 @@ def prepare_cell_centered_dataset(data_dir, output_dir, sample_ids=None, *, grou
     (output_dir / "var_genes.json").write_text(json.dumps({"genes": common}, indent=2) + "\n")
     create_cell_splits(output_dir, ids, groups=groups, n_folds=n_folds, seed=seed)
     return records
+
+
+def create_cell_label_dataset(save_dir, base_root, *, prefix="XeniumPR", slide_subdirs=("slide1", "slide2"),
+                              ids=None, exclude_ids=None, metadata_csv="default", groups=None,
+                              n_folds=None, symlink=False, seed=42, label_col="cell_type"):
+    """Benchmark dataset of cell-type samples (``reader.xenium_cells`` ``*_celltype`` folders).
+
+    Discovers ``<base_root>/<slide>/<ROI>`` folders and names samples exactly like
+    ``create_benchmark_data_multislide`` (e.g. ``XeniumPR11S1ROI7``), copies (or symlinks) their
+    patches and adatas to ``save_dir/patches`` and ``save_dir/adata``, and writes held-out
+    splits. There is no gene selection (these adatas carry labels, not expression). Samples are
+    grouped by patient from ``metadata_csv`` (``"default"``: the HEST metadata CSV) unless
+    ``groups`` maps sample -> group; ``n_folds=None`` holds out one group per fold.
+    """
+    import anndata as ad
+    from loguru import logger
+    from gutdecoder.utils.prepare_eval_data import (
+        _DEFAULT_METADATA_CSV, _discover_samples_from_roots, _load_patient_map, _resolve_patient_ids, _transfer)
+
+    save_dir, base_root = Path(save_dir), Path(base_root)
+    samples = _discover_samples_from_roots([base_root / s for s in slide_subdirs], prefix=prefix, ids=ids)
+    sample_ids = sorted(sid for sid in samples if sid not in set(exclude_ids or ()))
+    if not sample_ids:
+        raise ValueError(f"No cell-type samples (with aligned_adata.h5ad) under {base_root}")
+    for sid in sample_ids:
+        if samples[sid]["patch"] is None:
+            raise FileNotFoundError(f"{sid}: no patches/*.h5 next to {samples[sid]['adata']}")
+        obs = ad.read_h5ad(samples[sid]["adata"], backed="r")
+        try:
+            if label_col not in obs.obs.columns:
+                raise KeyError(f"{sid}: obs has no '{label_col}' column; is {base_root} a cell-type folder?")
+        finally:
+            obs.file.close()
+    if groups is None:
+        patient_map, meta_df = _load_patient_map(_DEFAULT_METADATA_CSV if metadata_csv == "default" else metadata_csv)
+        patients, unresolved = _resolve_patient_ids(sample_ids, patient_map, meta_df)
+        if unresolved:
+            logger.warning(f"{len(unresolved)} samples have no patient in the metadata CSV; "
+                           f"each is its own group: {unresolved[:20]}")
+        groups = dict(zip(sample_ids, patients))
+
+    missing = []
+    for sid in sample_ids:
+        _transfer(samples[sid]["patch"], save_dir / "patches" / f"{sid}.h5", "patch", symlink, missing)
+        _transfer(samples[sid]["adata"], save_dir / "adata" / f"{sid}.h5ad", "adata", symlink, missing)
+    if missing:
+        raise FileNotFoundError(f"Missing files: {missing}")
+    create_cell_splits(save_dir, sample_ids, groups=groups, n_folds=n_folds, seed=seed)
+    logger.info(f"Cell-type dataset with {len(sample_ids)} samples created at {save_dir}")
+    return {"sample_ids": sample_ids, "groups": groups}

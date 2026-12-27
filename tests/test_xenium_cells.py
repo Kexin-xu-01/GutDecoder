@@ -178,135 +178,105 @@ def _write_labels(path, index, xy_um, labels, **cols):
     import anndata as ad
     obs = pd.DataFrame({"x": xy_um[:, 0], "y": xy_um[:, 1],
                         "CellAnnotation.Level0": pd.Categorical(labels),
-                        "CellAnnotation.Level1": pd.Categorical([f"{v}-fine" for v in labels]), **cols},
-                       index=index)
+                        "CellAnnotation.Level1": pd.Categorical([v if v is None else f"{v}-fine" for v in labels]),
+                        **cols}, index=index)
     ad.AnnData(np.zeros((len(index), 1), np.float32), obs=obs).write_h5ad(path)
 
 
-def test_labels_match_by_id_column(tmp_path):
-    from gutdecoder.reader.xenium_cells import attach_cell_labels, read_cell_labels
+def test_label_sample_uses_its_own_cells_independently(xenium_sample, tmp_path):
+    """Baysor cells sit elsewhere than Xenium's; they are used as-is, never matched."""
     import anndata as ad
-    cells = ad.AnnData(np.ones((3, 1)), obs=pd.DataFrame(
-        {"x_centroid": [0., 10, 20], "y_centroid": [0., 0, 0]}, index=["a-1", "b-1", "c-1"]))
-    path = tmp_path / "lab.h5ad"
-    _write_labels(path, ["SEU-1", "SEU-2"], np.array([[99., 99], [99, 99]]), ["T", "B"],
-                  cell=["c-1", "a-1"])
-    summary = attach_cell_labels(cells, read_cell_labels(path))
-    assert summary["label_match_method"] == "id" and summary["n_labelled_cells"] == 2
-    assert cells.obs["cell_type"].tolist()[0] == "B" and cells.obs["cell_type"].tolist()[2] == "T"
-    assert pd.isna(cells.obs["cell_type"].iloc[1])
-    assert cells.obs["CellAnnotation.Level1"].iloc[2] == "T-fine"
-
-
-def test_labels_fall_back_to_nearest_centroid(tmp_path):
-    from gutdecoder.reader.xenium_cells import attach_cell_labels, read_cell_labels
-    import anndata as ad
-    cells = ad.AnnData(np.ones((3, 1)), obs=pd.DataFrame(
-        {"x_centroid": [0., 10, 20], "y_centroid": [0., 0, 0]}, index=["a", "b", "c"]))
-    path = tmp_path / "lab.h5ad"
-    _write_labels(path, ["baysor-1", "baysor-2"], np.array([[1., 1], [19, 0]]), ["Epi", "Mac"])
-    summary = attach_cell_labels(cells, read_cell_labels(path), max_dist_um=3)
-    assert summary["label_match_method"] == "nearest"
-    labels = cells.obs["cell_type"]
-    assert labels.iloc[0] == "Epi" and pd.isna(labels.iloc[1]) and labels.iloc[2] == "Mac"
-    assert cells.obs["label_match_dist_um"].iloc[2] == pytest.approx(1.0)
-
-
-def test_build_sample_with_labels(xenium_sample, tmp_path):
-    import anndata as ad
-    exp, img_path, _, px = xenium_sample
-    labels = tmp_path / "XeniumPR1S1ROI1.h5ad"
-    um = px * PIXEL_SIZE
-    _write_labels(labels, [f"seg{i}" for i in range(3)], um[[1, 3, 4]] + 0.5, ["T", "B", "T"])
-    out = tmp_path / "ROI1"
-    build_xenium_cell_sample(exp, img_path, out, labels_h5ad=labels, he_pixel_size=PIXEL_SIZE,
-                             plot=False, drop_unlabelled=True, cell_source="xenium")
-    adata = ad.read_h5ad(out / "aligned_adata.h5ad")
-    assert adata.obs_names.tolist() == ["cell1", "cell3", "cell4"]
-    assert adata.obs["cell_type"].tolist() == ["T", "B", "T"]
-    metrics = json.loads((out / "metrics.json").read_text())
-    assert metrics["has_cell_labels"] and metrics["n_labelled_cells"] == 3
-    assert metrics["cell_source"] == "xenium" and metrics["label_match_method"] == "nearest"
-    assert metrics["label_annotation_col"] == "CellAnnotation.Level0"
-
-
-def test_row_paths_pick_up_optional_labels(tmp_path):
-    row = _sheet_row(tmp_path / "exp", tmp_path / "a.tif", h5ad="/lab/XeniumPR1S1ROI3.h5ad")
-    assert xenium_row_paths(pd.Series(row))["labels_h5ad"] == Path("/lab/XeniumPR1S1ROI3.h5ad")
-    assert xenium_row_paths(pd.Series(_sheet_row(tmp_path / "exp", tmp_path / "a.tif")))["labels_h5ad"] is None
-
-
-def test_build_sample_uses_labelled_cells_themselves(xenium_sample, tmp_path):
-    import anndata as ad
-    import scipy.sparse as sp
+    from gutdecoder.reader.xenium_cells import build_cell_label_sample
     exp, img_path, image, _ = xenium_sample
-    # three Baysor-style cells (microns), one outside the 64 x 48 image; plus a control feature
-    um = np.array([[4., 3], [20, 15], [25, 20], [100, 100]])
-    counts = np.array([[2, 0, 1], [1, 3, 0], [0, 4, 0], [5, 5, 0]], dtype=np.float32)
-    obs = pd.DataFrame({"x": um[:, 0], "y": um[:, 1], "area": [10., 20, 30, 40],
-                        "nCount_xenium": counts.sum(1),
-                        "CellAnnotation.Level0": pd.Categorical(["Epi", "Mac", "T", "B"])},
-                       index=["CR1-1", "CR1-2", "CR1-3", "CR1-4"])
-    lab = ad.AnnData(np.log1p(counts), obs=obs,
-                     var=pd.DataFrame(index=["G1", "G2", "NegControlProbe_1"]))
-    lab.layers["counts"] = sp.csr_matrix(counts)
-    labels = tmp_path / "XeniumR2S1ROI1.h5ad"
-    lab.write_h5ad(labels)
+    um = np.array([[4., 3], [20, 15], [25, 20], [7, 12], [100, 100]])  # last one outside the image
+    labels = tmp_path / "XeniumPR1S1ROI1.h5ad"
+    _write_labels(labels, ["CR1-1", "CR1-2", "CR1-3", "CR1-4", "CR1-5"], um, ["Epi", "Mac", None, "T", "B"])
 
-    out = tmp_path / "ROI1"
-    build_xenium_cell_sample(exp, img_path, out, labels_h5ad=labels, he_pixel_size=PIXEL_SIZE,
-                             target_patch_size=4, plot=False)
+    out = tmp_path / "XeniumPR1_celltype" / "slide1" / "ROI1"
+    record = build_cell_label_sample(labels, exp, img_path, out, he_pixel_size=PIXEL_SIZE,
+                                     target_patch_size=4, plot=False)
     adata = ad.read_h5ad(out / "aligned_adata.h5ad")
-    assert adata.obs_names.tolist() == ["CR1-1", "CR1-2", "CR1-3"]
-    assert adata.var_names.tolist() == ["G1", "G2"]
-    np.testing.assert_array_equal(adata.X.toarray(), counts[:3, :2])
+    assert adata.obs_names.tolist() == ["CR1-1", "CR1-2", "CR1-4"]  # unlabelled + outside dropped
+    assert adata.n_vars == 0 and record["n_genes"] == 0
     assert adata.obs["cell_type"].tolist() == ["Epi", "Mac", "T"]
-    np.testing.assert_allclose(adata.obsm["spatial"], um[:3] / PIXEL_SIZE)
+    assert adata.obs["CellAnnotation.Level1"].tolist() == ["Epi-fine", "Mac-fine", "T-fine"]
+    np.testing.assert_allclose(adata.obsm["spatial"], um[[0, 1, 3]] / PIXEL_SIZE)
     with h5py.File(out / "patches" / "ROI1.h5") as f:
-        assert f["barcode"].asstr()[:].ravel().tolist() == ["CR1-1", "CR1-2", "CR1-3"]
-        x, y = f["centers"][0]
-        np.testing.assert_array_equal(f["img"][0][2, 2], image[y, x])
+        assert f["barcode"].asstr()[:].ravel().tolist() == ["CR1-1", "CR1-2", "CR1-4"]
+        for patch, (x, y) in zip(f["img"][:], f["centers"][:]):
+            np.testing.assert_array_equal(patch[2, 2], image[y, x])
     metrics = json.loads((out / "metrics.json").read_text())
-    assert metrics["cell_source"] == "labelled" and metrics["counts_from"] == "layers['counts']"
+    assert metrics["cell_source"] == "labels" and metrics["sample_kind"] == "cell_type"
+    assert metrics["cell_type_counts"] == {"Epi": 1, "Mac": 1, "T": 1}
+    assert "label_match_method" not in metrics
+
+    kept = build_cell_label_sample(labels, exp, img_path, tmp_path / "keep", he_pixel_size=PIXEL_SIZE,
+                                   keep_unlabelled=True, plot=False, link_image=False)
+    assert kept["n_cells"] == 4
 
 
-def test_labelled_cells_require_integer_counts(xenium_sample, tmp_path):
+def test_expression_sample_ignores_labels(xenium_sample, tmp_path):
     import anndata as ad
-    from gutdecoder.reader.xenium_cells import load_labelled_cells
-    exp = xenium_sample[0]
-    obs = pd.DataFrame({"x": [1., 2], "y": [1., 2], "CellAnnotation.Level0": ["a", "b"]}, index=["c1", "c2"])
-    path = tmp_path / "norm.h5ad"
-    ad.AnnData(np.array([[0.5, 1.2], [0.1, 0.0]], np.float32), obs=obs).write_h5ad(path)
-    with pytest.raises(ValueError, match="integer counts"):
-        load_labelled_cells(path, exp)
+    exp, img_path, _, _ = xenium_sample
+    build_xenium_cell_sample(exp, img_path, tmp_path / "ROI1", he_pixel_size=PIXEL_SIZE, plot=False)
+    adata = ad.read_h5ad(tmp_path / "ROI1" / "aligned_adata.h5ad")
+    assert "cell_type" not in adata.obs
+    assert json.loads((tmp_path / "ROI1" / "metrics.json").read_text())["cell_source"] == "xenium"
 
 
-def test_label_only_h5ad_takes_xenium_counts_by_cell_id(xenium_sample, tmp_path):
-    """Like XeniumPR11S1ROI7.h5ad: no X, Xenium cell IDs, niche labels, micron centroids."""
+def test_label_only_h5ad_like_pr11(xenium_sample, tmp_path):
+    """Like XeniumPR11S1ROI7.h5ad: no X, niche labels, micron centroids in cell_centroid_x/y."""
     import anndata as ad
-    exp, img_path, _, px = xenium_sample
-    keep = [4, 1, 3]  # labelled subset, in a different order than the Xenium matrix
-    um = px[keep] * PIXEL_SIZE
-    obs = pd.DataFrame({"cell_id": [f"cell{i}" for i in keep],
+    from gutdecoder.reader.xenium_cells import build_cell_label_sample
+    exp, img_path, _, _ = xenium_sample
+    um = np.array([[3., 4], [15, 10], [22, 18]])
+    obs = pd.DataFrame({"cell_id": ["aaa-1", "bbb-1", "ccc-1"],
                         "cell_centroid_x": um[:, 0], "cell_centroid_y": um[:, 1],
                         "niches": pd.Categorical(["Crypt base", "Upper crypt", "Mesentery"]),
                         "niches_ENS_split": pd.Categorical(["Crypt base", "Upper crypt", "Mesentery"]),
                         "neural_niche_id": pd.Categorical([np.nan, "SLIDE1:P044", np.nan])},
-                       index=[f"cell{i}" for i in keep])
+                       index=["aaa-1", "bbb-1", "ccc-1"])
     lab = ad.AnnData(obs=obs)
-    lab.obsm["spatial"] = um
     labels = tmp_path / "XeniumPR11S1ROI7.h5ad"
     lab.write_h5ad(labels)
 
     out = tmp_path / "ROI7"
-    build_xenium_cell_sample(exp, img_path, out, labels_h5ad=labels, he_pixel_size=PIXEL_SIZE,
-                             target_patch_size=4, plot=False)
+    build_cell_label_sample(labels, exp, img_path, out, he_pixel_size=PIXEL_SIZE, target_patch_size=4, plot=False)
     adata = ad.read_h5ad(out / "aligned_adata.h5ad")
-    assert adata.obs_names.tolist() == ["cell4", "cell1", "cell3"]
+    assert adata.obs_names.tolist() == ["aaa-1", "bbb-1", "ccc-1"]
     assert adata.obs["cell_type"].tolist() == ["Crypt base", "Upper crypt", "Mesentery"]
     assert adata.obs["neural_niche_id"].iloc[1] == "SLIDE1:P044"
-    np.testing.assert_array_equal(adata.X.toarray(), [[2, 1], [3, 0], [4, 4]])
-    np.testing.assert_allclose(adata.obs["label_centroid_offset_um"], 0)
-    metrics = json.loads((out / "metrics.json").read_text())
-    assert metrics["counts_from"].startswith("cell_feature_matrix.h5")
-    assert metrics["label_annotation_col"] == "niches"
+    np.testing.assert_allclose(adata.obsm["spatial"], um / PIXEL_SIZE)
+    assert json.loads((out / "metrics.json").read_text())["label_annotation_col"] == "niches"
+
+
+def test_row_paths_give_separate_label_folder(tmp_path):
+    row = _sheet_row(tmp_path / "exp", tmp_path / "a.tif", h5ad="/lab/XeniumPR1S1ROI3.h5ad")
+    paths = xenium_row_paths(pd.Series(row), output_root=tmp_path / "out")
+    assert paths["labels_h5ad"] == Path("/lab/XeniumPR1S1ROI3.h5ad")
+    assert paths["label_out_dir"] == tmp_path / "out" / "XeniumPR1_celltype" / "slide1" / "ROI3"
+    assert paths["out_dir"] == tmp_path / "out" / "XeniumPR1_cell" / "slide1" / "ROI3"
+    assert xenium_row_paths(pd.Series(_sheet_row(tmp_path / "exp", tmp_path / "a.tif")))["labels_h5ad"] is None
+    with pytest.raises(ValueError, match="differ"):
+        xenium_row_paths(pd.Series(row), suffix="_x", label_suffix="_x")
+
+
+def test_cell_label_dataset_from_label_folders(xenium_sample, tmp_path):
+    pytest.importorskip("hest")
+    import anndata as ad
+    from gutdecoder.reader.xenium_cells import build_cell_label_sample
+    from gutdecoder.utils.cell_centered import create_cell_label_dataset
+    exp, img_path, _, _ = xenium_sample
+    labels = tmp_path / "lab.h5ad"
+    _write_labels(labels, ["c1", "c2", "c3"], np.array([[4., 3], [20, 15], [7, 12]]), ["Epi", "Mac", "T"])
+    base = tmp_path / "XeniumPR1_celltype"
+    for roi in ("ROI1", "ROI2"):
+        build_cell_label_sample(labels, exp, img_path, base / "slide1" / roi, he_pixel_size=PIXEL_SIZE,
+                                target_patch_size=4, plot=False, link_image=False)
+    dataset = tmp_path / "dataset"
+    result = create_cell_label_dataset(dataset, base, metadata_csv=None)
+    assert len(result["sample_ids"]) == 2
+    for sid in result["sample_ids"]:
+        assert (dataset / "patches" / f"{sid}.h5").is_file()
+        assert ad.read_h5ad(dataset / "adata" / f"{sid}.h5ad").obs["cell_type"].notna().all()
+    assert (dataset / "splits" / "train_0.csv").is_file() and (dataset / "splits" / "test_1.csv").is_file()

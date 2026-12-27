@@ -135,26 +135,27 @@ xenium_data/XeniumPR1_cell/slide1/ROI1/
 Cells outside the H&E image, inside the `crop_100_um` exclusion regions, or with zero counts are
 dropped.
 
-For rows with a labelled h5ad in the `h5ad` column (for example the Baysor-segmented
-`fistula_480` samples), the labelled cells themselves become the observations. Their counts,
-their micron centroids (`x`/`y`, aligned to the H&E with the sample's alignment matrix) and
-their labels are all used. Counts come from the first integer-valued matrix among
-`layers['counts']`, `raw.X` and `X`, and the run stops if none of them holds counts. Totals are
-checked against `nCount_xenium` when that column is present. `--annotation-col` (default
-`CellAnnotation.Level0`) becomes `obs['cell_type']`, and the other `CellAnnotation*` /
-`Annotation_Level*` / `predicted.id` / `niche` columns are kept. `metrics.json` records
-`cell_source` and `counts_from`, and `spatial_plots/cell_type.png` shows the labels.
+Rows with a labelled h5ad in the `h5ad` column (for example Baysor segmentations, or the niche
+files with `cell_centroid_x/y` and `niches`) also get a second, independent cell-type folder.
+Its observations are the labelled cells themselves, with patches centred on their own micron
+centroids (aligned to the H&E with the sample's experiment pixel size and alignment matrix).
+Xenium cells are never matched to labelled cells; expression stays on Xenium's segmentation and
+transcript assignment.
 
-A labelled h5ad that holds no expression matrix, only labels (for example the niche files with
-`cell_id`, `cell_centroid_x/y` and `niches`), still defines the cells and their labels. Their
-counts and centroids then come from Xenium's `cell_feature_matrix.h5` and `cells.parquet`,
-matched by `cell_id`. The distance between the labelled and Xenium centroids is saved in
-`obs['label_centroid_offset_um']`. When `--annotation-col` is missing from the file,
-`cell_type` falls back to `predicted.id`, `cell_type` or `niches`, in that order.
+```
+xenium_data/XeniumPR1_celltype/slide1/ROI1/
+  aligned_adata.h5ad        labelled cells, no genes; obs['cell_type'] + other annotation columns
+  patches/ROI1.h5           crops centred on the labelled cells; barcode == aligned_adata.obs_names
+  metrics.json              as above, plus cell_type_counts and label_annotation_col
+  spatial_plots/cell_type.png
+```
 
-`--cell-source xenium` instead keeps Xenium's own cells and copies the labels onto them. Cells
-are matched by ID when possible, otherwise by nearest centroid within `--max-label-dist-um`
-(default 5 µm). Unmatched cells keep NaN labels, or are removed with `--drop-unlabelled`. The output can be passed straight to `create_benchmark_data_multislide` and the benchmark.
+`--annotation-col` (default `CellAnnotation.Level0`) becomes `obs['cell_type']`; when it is
+missing, `predicted.id`, `cell_type` or `niches` is used, in that order. The other
+`CellAnnotation*` / `Annotation_Level*` / `predicted.id` / `cell_type` / `niche` columns are
+kept. Unlabelled cells are dropped unless `--keep-unlabelled`. `--label-suffix` (default
+`_celltype`) names the folder and `--outputs expression` / `--outputs cell_type` builds only one
+of the two.
 
 ```bash
 python -m gutdecoder.reader.xenium_cells XeniumPR1S1ROI1 XeniumPR1S1ROI2 --target-patch-size 32
@@ -163,12 +164,17 @@ python -m gutdecoder.reader.xenium_cells XeniumPR1S1ROI1 --target-patch-size 64 
 ```
 
 ```python
-from gutdecoder.reader.xenium_cells import process_xenium_directory, build_xenium_cell_sample
+from gutdecoder.reader.xenium_cells import process_xenium_directory
 from gutdecoder.utils.prepare_eval_data import create_benchmark_data_multislide
+from gutdecoder.utils.cell_centered import create_cell_label_dataset
 
 process_xenium_directory(sample_ids=["XeniumPR1S1ROI1", "XeniumPR1S1ROI2"], target_patch_size=32)
+# expression benchmark (Xenium cells)
 create_benchmark_data_multislide("eval/data/XeniumPR1_cell", K=4, prefix="XeniumPR",
                                  base_root="xenium_data/XeniumPR1_cell", slide_subdirs=["slide1"])
+# cell-type dataset (labelled cells); no gene selection, patient-held-out splits
+create_cell_label_dataset("eval/data/XeniumPR1_celltype", "xenium_data/XeniumPR1_celltype",
+                          prefix="XeniumPR", slide_subdirs=["slide1"])
 ```
 
 ### Stain normalisation
@@ -248,21 +254,21 @@ should always share a group when reporting patient-level generalization.
 
 ### Cell-type classification from cell-centred patches
 
-With cell labels in the expression tables, each cell-centred patch is a classification example.
-These labels come from `obs['cell_type']`, which the Xenium reader fills from the labelled
-h5ad. A patch's label is `obs[label_col]` of `adata/<sample>.h5ad` for the same barcode.
-Classification uses the same dataset folder, split CSVs and cached embeddings as the
-expression benchmark.
+Each cell-centred patch of a cell-type dataset (`create_cell_label_dataset`, built from the
+`*_celltype` folders) is one classification example. A patch's label is `obs[label_col]`
+(default `cell_type`) of `adata/<sample>.h5ad` for the same barcode, so labels and patches both
+come from the labelled segmentation. Embeddings are cached in the dataset folder like the
+expression benchmark's.
 
 ```bash
-python -m gutdecoder.bench.cell_centered classify eval/data/XeniumPR11_cell results/cell_types/ \
+python -m gutdecoder.bench.cell_centered classify eval/data/XeniumPR11_celltype results/cell_types/ \
   --encoder uni_v2 --weights-root eval/fm_v1 --label-col cell_type --method logistic
 ```
 
 ```python
 from gutdecoder.bench.cell_classification import classify_cell_types
 
-classify_cell_types("eval/data/XeniumPR11_cell", "results/cell_types", encoder="uni_v2",
+classify_cell_types("eval/data/XeniumPR11_celltype", "results/cell_types", encoder="uni_v2",
                     label_col="niches_ENS_split", max_train_per_class=20000)
 ```
 
