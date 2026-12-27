@@ -31,7 +31,7 @@ def patch_hest_samples(
     target_pixel_size: float = 0.5,
     threshold: float = 0.15,
     verbose: int = 1,
-    coords_only: bool = False,
+    coords_only: bool = True,
 ):
     """
     Extract H&E patches for Xenium-format HEST samples and save under
@@ -45,11 +45,12 @@ def patch_hest_samples(
           metrics.json (optional)
           tissue_seg/                 (optional; used as mask if present)
 
-    With coords_only=True the saved .h5 has no images: patches are read from
+    With coords_only=True (the default) the saved .h5 has no images: patches are read from
     aligned_fullres_HE.tif when they are embedded, so keep the sample folder in place. HEST
     writes the images to a temporary file first; they are compared with patches re-read from
-    the slide and then discarded. Samples already patched are skipped as usual; shrink those
-    with ``python -m gutdecoder.reader.patch_storage``.
+    the slide and then discarded. Samples already patched are skipped, with or without images;
+    shrink old ones with ``python -m gutdecoder.reader.patch_storage``. coords_only=False stores
+    images, and patches coords-only samples again to add them.
     """
     root = Path(root)
     settings = dict(target_patch_size=target_patch_size, target_pixel_size=target_pixel_size, threshold=threshold)

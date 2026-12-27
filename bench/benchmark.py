@@ -19,6 +19,7 @@ from loguru import logger
 from sklearn.preprocessing import StandardScaler
 from sklearn.pipeline import Pipeline
 from tqdm import tqdm
+import h5py
 import joblib
 
 from gutdecoder.bench.fusion import fuse_embeddings, read_slide_embedding
@@ -26,13 +27,13 @@ from gutdecoder.bench.cpath_model_zoo.inference_models import (
     CustomInferenceEncoder, InferenceEncoder, inf_encoder_factory)
 
 
-from hest.bench.st_dataset import H5PatchDataset
 from torch.utils.data import DataLoader
 from huggingface_hub import snapshot_download
 
 from gutdecoder.bench.st_dataset import load_adata
 from gutdecoder.bench.trainer import train_test_reg
-from gutdecoder.reader.patch_storage import CoordsPatchDataset, has_images
+from gutdecoder.reader.patch_storage import CoordsPatchDataset
+from gutdecoder.utils.artifacts import embeddings_are_current, patch_signature
 from gutdecoder.utils.workflow_config import coerce_bool
 from gutdecoder.utils.inference_dump import TARGETS_DIRNAME, save_inference_dump
 from hest.bench.utils.file_utils import read_assets_from_h5, save_hdf5
@@ -410,13 +411,25 @@ def _load_split_assets(train_df, test_df, args, bench_data_root, embedding_dir,
 
 
 def _extract_sample_embeddings(tile_h5_path, embed_path, encoder, args, device):
-    """Extract one sample using the existing transforms, order, and precision."""
-    dataset_class = H5PatchDataset if has_images(tile_h5_path) else CoordsPatchDataset
-    dataset = dataset_class(tile_h5_path, img_transform=encoder.eval_transforms)
+    """Extract one sample using the existing transforms, order, and precision.
+
+    The file appears under its final name only when complete, and records which patches it is from.
+    """
+    # Used for stored images too: memory of HEST's H5PatchDataset workers grows with every patch read.
+    dataset = CoordsPatchDataset(tile_h5_path, img_transform=encoder.eval_transforms)
     loader = torch.utils.data.DataLoader(
         dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers,
     )
-    return embed_tiles(loader, encoder, embed_path, device, encoder.precision)
+    embed_path = Path(embed_path)
+    partial = embed_path.with_name(f".{embed_path.name}.{os.getpid()}.part")
+    try:
+        embed_tiles(loader, encoder, str(partial), device, encoder.precision)
+        with h5py.File(partial, "r+") as handle:
+            handle.attrs["patch_signature"] = patch_signature(tile_h5_path)
+        partial.replace(embed_path)
+    finally:
+        partial.unlink(missing_ok=True)
+    return str(embed_path)
 
 
 def _fit_split(X_train, X_test, y_train, y_test, args, genes):
@@ -539,7 +552,7 @@ def predict_single_split(
             embed_path = os.path.join(embedding_dir, f"{row.sample_id}.h5")
             if not extract_tiles:
                 continue
-            if os.path.isfile(embed_path) and not overwrite:
+            if not overwrite and embeddings_are_current(embed_path, tile_h5_path):
                 logger.info(f"Skipping {row.sample_id} as it already exists")
                 continue
             if encoder is None:

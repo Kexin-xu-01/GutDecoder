@@ -111,11 +111,15 @@ def classification_metrics(y_true, y_pred, proba, classes) -> dict:
 
 def _ensure_embeddings(rows, dataset_dir, embedding_dir, encoder_name, weights_root, custom_encoder,
                        device, batch_size, num_workers, overwrite):
-    """Embed each sample's patches once, reusing the benchmark's extraction code and cache."""
+    """Embed each sample's patches once, reusing the benchmark's extraction code and cache.
+
+    Saved embeddings are checked against the patches first; see ``artifacts.embeddings_are_current``.
+    """
     from types import SimpleNamespace
 
     from gutdecoder.bench.benchmark import _extract_sample_embeddings, get_bench_weights
     from gutdecoder.bench.cpath_model_zoo.inference_models import inf_encoder_factory
+    from gutdecoder.utils.artifacts import embeddings_are_current
 
     embedding_dir.mkdir(parents=True, exist_ok=True)
     args = SimpleNamespace(batch_size=batch_size, num_workers=num_workers)
@@ -124,7 +128,7 @@ def _ensure_embeddings(rows, dataset_dir, embedding_dir, encoder_name, weights_r
     encoder = None
     for sample_id, patches_path in rows:
         embed_path = embedding_dir / f"{sample_id}.h5"
-        if embed_path.is_file() and not overwrite:
+        if not overwrite and embeddings_are_current(embed_path, dataset_dir / patches_path):
             continue
         if encoder is None:
             encoder = custom_encoder if custom_encoder is not None else \
@@ -176,7 +180,8 @@ def classify_cell_types(dataset_dir, results_dir, *, label_col: str = "cell_type
     (from ``prepare_cell_centered_dataset``, ``create_cell_splits`` or
     ``create_benchmark_data_multislide``). Embeddings are cached under
     ``<embed_dir>/<dataset name>/<encoder>/`` (default ``<dataset_dir>/ST_data_emb``), the same
-    location ``train_cell_centered`` uses. ``class_weight='balanced'`` reweights rare cell
+    location ``train_cell_centered`` uses, so name the dataset folder after its patch
+    configuration. ``class_weight='balanced'`` reweights rare cell
     types; ``max_train_per_class`` subsamples abundant ones.
     """
     import joblib
@@ -196,9 +201,10 @@ def classify_cell_types(dataset_dir, results_dir, *, label_col: str = "cell_type
     splits = [(pd.read_csv(split_dir / f"train_{i}.csv"), pd.read_csv(split_dir / f"test_{i}.csv"))
               for i in range(n_splits)]
     all_rows = pd.concat([f for pair in splits for f in pair]).drop_duplicates("sample_id")
-    _ensure_embeddings(all_rows[["sample_id", "patches_path"]].itertuples(index=False, name=None),
-                       dataset_dir, embedding_dir, model_name, weights_root, custom_encoder,
-                       device, batch_size, num_workers, overwrite)
+    _ensure_embeddings(
+        all_rows[["sample_id", "patches_path"]].itertuples(index=False, name=None),
+        dataset_dir, embedding_dir, model_name, weights_root, custom_encoder,
+        device, batch_size, num_workers, overwrite)
 
     config = {"label_col": label_col, "encoder": model_name, "method": method,
               "class_weight": class_weight, "min_cells_per_class": min_cells_per_class,
@@ -227,8 +233,15 @@ def classify_cell_types(dataset_dir, results_dir, *, label_col: str = "cell_type
 
         pipeline = _make_classifier(method, seed, class_weight, dimreduce, latent_dim)
         logger.info(f"split {i}: fitting {method} on {len(y_train)} cells, {len(classes)} classes")
-        pipeline.fit(X_train, y_train)
-        model_classes = list(pipeline.classes_)
+        if method == "mlp":
+            # MLPClassifier's early stopping fails on string labels, so it is trained on positions
+            # in the sorted class list; the bundle's "classes" maps predictions back to names.
+            model_classes, codes = np.unique(y_train, return_inverse=True)
+            model_classes = model_classes.tolist()
+            pipeline.fit(X_train, codes)
+        else:
+            pipeline.fit(X_train, y_train)
+            model_classes = list(pipeline.classes_)
         proba = pipeline.predict_proba(X_test[known])
         pred = np.asarray(model_classes, dtype=object)[proba.argmax(axis=1)]
         metrics = classification_metrics(y_test[known], pred, proba, model_classes)

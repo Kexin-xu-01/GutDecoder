@@ -175,9 +175,16 @@ def test_patching_wrapper_coords_only(slide, hest_file, monkeypatch):
     root, out = slide.parent.parent, slide.parent / "patches" / "sample.h5"
     kwargs = dict(ids=["sample"], target_patch_size=6, target_pixel_size=0.5, verbose=0)
 
-    patching_wrapper.patch_hest_samples(root, coords_only=True, **kwargs)
+    patching_wrapper.patch_hest_samples(root, **kwargs)  # default: coords-only
     _assert_same_patches(source, out)
-    patching_wrapper.patch_hest_samples(root, **kwargs)  # default: images are wanted again
+    before = out.stat().st_mtime_ns
+    patching_wrapper.patch_hest_samples(root, **kwargs)  # a rerun does not bring the images back
+    assert not has_images(out) and out.stat().st_mtime_ns == before
+    with h5py.File(out, "r+") as f:  # as if the slide had been replaced by one of another size
+        f.attrs["image_size_bytes"] = int(f.attrs["image_size_bytes"]) + 1
+    patching_wrapper.patch_hest_samples(root, **kwargs)
+    _assert_same_patches(source, out)  # patched again
+    patching_wrapper.patch_hest_samples(root, coords_only=False, **kwargs)  # images only on request
     assert has_images(out)
     patching_wrapper.patch_hest_samples(root, coords_only=True, **kwargs)  # complete, so skipped
     assert has_images(out)

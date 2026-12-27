@@ -168,7 +168,7 @@ class PatchImages:
 
 
 class CoordsPatchDataset:
-    """Coords-only counterpart of HEST's ``H5PatchDataset`` (same items, for a DataLoader)."""
+    """Same items as HEST's ``H5PatchDataset``, for a DataLoader; reads coords-only files and stored images."""
 
     def __init__(self, path, img_transform=None):
         self.images, self.img_transform = PatchImages(path), img_transform

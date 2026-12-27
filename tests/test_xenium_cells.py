@@ -174,6 +174,27 @@ def test_process_directory_reports_unknown_ids_and_failures(tmp_path):
         process_xenium_directory(xlsx, output_root=tmp_path / "out", plot=False)
 
 
+def test_process_directory_rebuilds_samples_of_a_replaced_slide(xenium_sample, tmp_path):
+    pytest.importorskip("openpyxl")
+    import h5py
+    exp, img_path, *_ = xenium_sample
+    np.savetxt(img_path.parent / "matrix.csv", np.eye(3), delimiter=",")
+    xlsx, out = tmp_path / "sheet.xlsx", tmp_path / "out"
+    pd.DataFrame([_sheet_row(exp, img_path)]).to_excel(xlsx, index=False)
+    kwargs = dict(output_root=out, outputs=("expression",),
+                  coords_only=True, target_patch_size=4, target_pixel_size=None,
+                  he_pixel_size=PIXEL_SIZE, plot=False)
+    assert len(process_xenium_directory(xlsx, **kwargs)) == 1
+    assert process_xenium_directory(xlsx, **kwargs) == []  # done
+    patches = next(out.rglob("patches/*.h5"))
+    size = img_path.stat().st_size
+    with h5py.File(patches, "r+") as f:
+        f.attrs["image_size_bytes"] = size + 1
+    assert len(process_xenium_directory(xlsx, **kwargs)) == 1
+    with h5py.File(patches, "r") as f:
+        assert f.attrs["image_size_bytes"] == size
+
+
 def _write_labels(path, index, xy_um, labels, **cols):
     import anndata as ad
     obs = pd.DataFrame({"x": xy_um[:, 0], "y": xy_um[:, 1],
@@ -280,3 +301,24 @@ def test_cell_label_dataset_from_label_folders(xenium_sample, tmp_path):
         assert (dataset / "patches" / f"{sid}.h5").is_file()
         assert ad.read_h5ad(dataset / "adata" / f"{sid}.h5ad").obs["cell_type"].notna().all()
     assert (dataset / "splits" / "train_0.csv").is_file() and (dataset / "splits" / "test_1.csv").is_file()
+
+    # A rebuild keeps the splits, refreshes the data and says so loudly.
+    from loguru import logger
+    sid = result["sample_ids"][0]
+    old_splits = {f.name: f.read_text() for f in (dataset / "splits").iterdir()}
+    (dataset / "patches" / f"{sid}.h5").write_bytes(b"old")
+    messages = []
+    handler = logger.add(messages.append, level="WARNING", format="{message}")
+    try:
+        create_cell_label_dataset(dataset, base, metadata_csv=None, groups=dict.fromkeys(result["sample_ids"], "P1"))
+    finally:
+        logger.remove(handler)
+    assert (dataset / "patches" / f"{sid}.h5").read_bytes() != b"old"
+    assert {f.name: f.read_text() for f in (dataset / "splits").iterdir()} == old_splits
+    text = "".join(messages)
+    assert "EXISTING SPLITS KEPT" in text and "SAME PATIENT/GROUP IN TRAIN AND TEST" in text
+
+    # Impossible folds are reported before anything is written.
+    with pytest.raises(ValueError, match="n_folds"):
+        create_cell_label_dataset(tmp_path / "new", base, metadata_csv=None, n_folds=9)
+    assert not (tmp_path / "new").exists()

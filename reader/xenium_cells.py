@@ -41,6 +41,7 @@ import pandas as pd
 from loguru import logger
 
 from gutdecoder.config import XENIUM_DATA_ROOT, XENIUM_DIRECTORY_XLSX
+from gutdecoder.utils.artifacts import slide_changed
 from gutdecoder.reader.cell_patching import CellCenteredPatcher
 from gutdecoder.reader.rules import parse_crop_rules
 from gutdecoder.reader.sample_meta import SampleRow
@@ -636,7 +637,13 @@ def process_xenium_directory(excel_path=XENIUM_DIRECTORY_XLSX, sample_ids=None, 
             jobs.append(("cell_type", paths["label_out_dir"], lambda out: build_cell_label_sample(
                 paths["labels_h5ad"], paths["experiment_dir"], paths["img_path"], out, **common, **label_kwargs)))
         for kind, out_dir, build in jobs:
-            if _done(out_dir, paths["name"]) and skip_existing and not overwrite:
+            patch_path = out_dir / "patches" / f"{paths['name']}.h5"
+            # Coords-only patches of a replaced slide cannot be read any more, so they are rebuilt.
+            stale = patch_path.exists() and slide_changed(patch_path)
+            if stale:
+                logger.warning(f"{label} [{kind}]: the slide has changed since {patch_path} was written; rebuilding")
+            common["overwrite"] = overwrite or stale
+            if _done(out_dir, paths["name"]) and skip_existing and not (overwrite or stale):
                 logger.info(f"{label} [{kind}]: already processed at {out_dir}, skipping")
                 continue
             try:

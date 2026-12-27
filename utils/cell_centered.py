@@ -90,6 +90,50 @@ def prepare_spatialdata_sample(sdata, output_dir, sample_id, *, table_key="anucl
     return prepare_cell_sample(image, expression, output_dir, sample_id, image_key=image_key, **kwargs)
 
 
+def _plan_cell_splits(ids, groups, n_folds, seed):
+    """Validated held-out folds for ``ids``; nothing is written."""
+    memberships = {}
+    for sid in ids:
+        _sample_name(sid)
+        group = groups.get(sid) if groups is not None else sid
+        if group is None or str(group).strip() == "":
+            raise ValueError(f"Missing group for {sid}")
+        memberships.setdefault(group, []).append(sid)
+    k = len(memberships) if n_folds is None else n_folds
+    if not isinstance(k, (int, np.integer)) or not 2 <= k <= len(memberships):
+        raise ValueError("n_folds must be between 2 and the number of independent groups")
+    return round_robin_plan(memberships, k, np.random.RandomState(seed))
+
+
+def _warn_reused_splits(split_dir, sample_ids, groups):
+    """Loudly report that existing splits are kept, and how they disagree with the new data."""
+    import pandas as pd
+    from loguru import logger
+
+    folds = {p.stem.split("_", 1)[1]: [set(pd.read_csv(split_dir / f"{k}_{p.stem.split('_', 1)[1]}.csv",
+                                                      dtype={"sample_id": str})["sample_id"])
+                                       for k in ("train", "test")]
+             for p in sorted(split_dir.glob("train_*.csv"))
+             if (split_dir / p.name.replace("train_", "test_", 1)).is_file()}
+    used = set().union(*(s for pair in folds.values() for s in pair))
+    lines = [f"EXISTING SPLITS KEPT, NO NEW SPLITS MADE: {split_dir}",
+             "Patches and labels were replaced, but the old train/test CSVs are used as they are;",
+             "n_folds, seed and groups of this call have no effect on them.",
+             f"To make new splits, move that folder away and run this again. Old folds: {len(folds)}"]
+    unused, gone = sorted(set(sample_ids) - used), sorted(used - set(sample_ids))
+    if unused:
+        lines.append(f"NOT USED, missing from the old splits ({len(unused)}): {unused}")
+    if gone:
+        lines.append(f"IN THE OLD SPLITS BUT NOT IN THIS DATASET, so any old files are used ({len(gone)}): {gone}")
+    leaks = {fold: sorted({str(groups[s]) for s in train if s in groups} & {str(groups[s]) for s in test if s in groups})
+             for fold, (train, test) in folds.items()}
+    leaks = {fold: shared for fold, shared in leaks.items() if shared}
+    if leaks:
+        lines.append(f"SAME PATIENT/GROUP IN TRAIN AND TEST, by fold: {leaks}")
+    bar = "!" * 100
+    logger.warning("\n".join(["", bar, *(f"!!  {line}" for line in lines), bar]))
+
+
 def create_cell_splits(dataset_dir, sample_ids=None, *, groups=None, n_folds=None, seed=42):
     """Write complete sample/group-held-out folds in the existing HEST CSV schema.
 
@@ -102,20 +146,12 @@ def create_cell_splits(dataset_dir, sample_ids=None, *, groups=None, n_folds=Non
                  (p.stem for p in (dataset_dir / "patches").glob("*.h5")))
     if not ids or len(set(ids)) != len(ids):
         raise ValueError("Provide nonempty unique sample IDs")
-    memberships = {}
     for sid in ids:
         _sample_name(sid)
         for path in [dataset_dir / "patches" / f"{sid}.h5", dataset_dir / "adata" / f"{sid}.h5ad"]:
             if not path.is_file():
                 raise FileNotFoundError(path)
-        group = groups.get(sid) if groups is not None else sid
-        if group is None or str(group).strip() == "":
-            raise ValueError(f"Missing group for {sid}")
-        memberships.setdefault(group, []).append(sid)
-    k = len(memberships) if n_folds is None else n_folds
-    if not isinstance(k, (int, np.integer)) or not 2 <= k <= len(memberships):
-        raise ValueError("n_folds must be between 2 and the number of independent groups")
-    plan = round_robin_plan(memberships, k, np.random.RandomState(seed))
+    plan = _plan_cell_splits(ids, groups, n_folds, seed)
     split_dir = dataset_dir / "splits"
     if split_dir.exists() and any(split_dir.iterdir()):
         raise FileExistsError(f"Split directory must be empty: {split_dir}")
@@ -187,6 +223,8 @@ def create_cell_label_dataset(save_dir, base_root, *, prefix="XeniumPR", slide_s
     splits. There is no gene selection (these adatas carry labels, not expression). Samples are
     grouped by patient from ``metadata_csv`` (``"default"``: the HEST metadata CSV) unless
     ``groups`` maps sample -> group; ``n_folds=None`` holds out one group per fold.
+    If ``save_dir/splits`` already has files, the data is replaced but those splits are kept, with
+    a loud warning.
     """
     import anndata as ad
     from loguru import logger
@@ -215,12 +253,21 @@ def create_cell_label_dataset(save_dir, base_root, *, prefix="XeniumPR", slide_s
                            f"each is its own group: {unresolved[:20]}")
         groups = dict(zip(sample_ids, patients))
 
+    # Find problems with the folds before any file is replaced.
+    split_dir = save_dir / "splits"
+    keep_splits = split_dir.is_dir() and any(split_dir.iterdir())
+    if not keep_splits:
+        _plan_cell_splits(sample_ids, groups, n_folds, seed)
+
     missing = []
     for sid in sample_ids:
         _transfer(samples[sid]["patch"], save_dir / "patches" / f"{sid}.h5", "patch", symlink, missing)
         _transfer(samples[sid]["adata"], save_dir / "adata" / f"{sid}.h5ad", "adata", symlink, missing)
     if missing:
         raise FileNotFoundError(f"Missing files: {missing}")
-    create_cell_splits(save_dir, sample_ids, groups=groups, n_folds=n_folds, seed=seed)
+    if not keep_splits:
+        create_cell_splits(save_dir, sample_ids, groups=groups, n_folds=n_folds, seed=seed)
     logger.info(f"Cell-type dataset with {len(sample_ids)} samples created at {save_dir}")
+    if keep_splits:
+        _warn_reused_splits(split_dir, sample_ids, groups)
     return {"sample_ids": sample_ids, "groups": groups}

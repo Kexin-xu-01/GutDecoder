@@ -184,14 +184,15 @@ create_cell_label_dataset("eval/data/XeniumPR1_celltype", "xenium_data/XeniumPR1
 
 ### Storing patch coordinates instead of images
 
-By default patch files store every image (`img`), as before. With `coords_only=True`
-(`--coords-only` on the command line) they keep only coordinates, barcodes and the slide path,
+`patch_hest_samples` stores coordinates only by default (`coords_only=False` stores images). The
+cell-centred commands store every image (`img`) unless given `coords_only=True` (`--coords-only`).
+Coords-only files keep only coordinates, barcodes and the slide path,
 like TRIDENT, and patches are cropped from the slide while they are embedded. The crops come from the
 same code, so pixels are identical; this is checked on a sample of patches when the file is
 written. Benchmark, classification and `evaluate` accept both kinds of file.
 
 ```python
-patch_hest_samples(root, coords_only=True)                             # HEST pseudo-spot patches
+patch_hest_samples(root)                                               # HEST pseudo-spot patches
 process_xenium_directory(sample_ids=["XeniumPR1S1ROI1"], coords_only=True)  # Xenium cells
 ```
 
@@ -291,8 +292,10 @@ should always share a group when reporting patient-level generalization.
 Each cell-centred patch of a cell-type dataset (`create_cell_label_dataset`, built from the
 `*_celltype` folders) is one classification example. A patch's label is `obs[label_col]`
 (default `cell_type`) of `adata/<sample>.h5ad` for the same barcode, so labels and patches both
-come from the labelled segmentation. Embeddings are cached in the dataset folder like the
-expression benchmark's.
+come from the labelled segmentation. Embeddings are cached in the dataset folder,
+as `<dataset>/<encoder>/<sample>.h5`. Name each dataset folder after its patch configuration (e.g.
+`XeniumPR11_cell_centered_112_um_25_mpp`): embeddings made from other patches are refused, and
+incomplete ones from an interrupted run are made again.
 
 ```bash
 python -m gutdecoder.bench.cell_centered classify eval/data/XeniumPR11_celltype results/cell_types/ \
