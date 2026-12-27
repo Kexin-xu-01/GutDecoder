@@ -96,26 +96,37 @@ class CellCenteredPatcher:
     def __len__(self):
         return len(self.coords)
 
-    def __iter__(self):
+    def crop(self, i):
+        """Patch ``i`` as an ``output_size`` x ``output_size`` x 3 uint8 array."""
         size = self.patch_size_target
-        for x, y in self.coords:
-            left, top = x - size // 2, y - size // 2
-            x0, y0 = max(0, left), max(0, top)
-            x1, y1 = min(self.width, left + size), min(self.height, top + size)
-            patch = np.full((size, size, 3), self.padding_value, dtype=np.uint8)
-            patch[y0-top:y1-top, x0-left:x1-left] = _numpy(self.image[y0:y1, x0:x1, :])
-            if self.output_size != size:
-                from PIL import Image
-                patch = np.asarray(Image.fromarray(patch).resize(
-                    (self.output_size, self.output_size), Image.BILINEAR))
-            yield patch, int(x), int(y)
+        x, y = self.coords[i]
+        left, top = x - size // 2, y - size // 2
+        x0, y0 = max(0, left), max(0, top)
+        x1, y1 = min(self.width, left + size), min(self.height, top + size)
+        patch = np.full((size, size, 3), self.padding_value, dtype=np.uint8)
+        patch[y0-top:y1-top, x0-left:x1-left] = _numpy(self.image[y0:y1, x0:x1, :])
+        if self.output_size != size:
+            from PIL import Image
+            patch = np.asarray(Image.fromarray(patch).resize(
+                (self.output_size, self.output_size), Image.BILINEAR))
+        return patch
 
-    def to_h5(self, path, barcodes=None):
+    def __iter__(self):
+        for i, (x, y) in enumerate(self.coords):
+            yield self.crop(i), int(x), int(y)
+
+    def to_h5(self, path, barcodes=None, *, coords_only=False, image_path=None, image_key=None):
         """Atomically write HEST-compatible img/coords/barcode datasets.
 
         Barcodes are variable-length UTF-8 strings of shape (N, 1), shared
         with the plural alias ``barcodes``. Existing output survives failure.
+
+        ``coords_only=True`` leaves out ``img`` and records ``image_path`` (and ``image_key`` for
+        a SpatialData Zarr store) so patches are cropped from the slide when they are read; see
+        ``gutdecoder.reader.patch_storage``. A sample of patches is re-read to check the source.
         """
+        if coords_only and image_path is None:
+            raise ValueError("coords_only=True needs image_path, the slide to read patches from")
         if not len(self):
             raise ValueError("Cannot write an empty patch dataset")
         if barcodes is None:
@@ -130,12 +141,17 @@ class CellCenteredPatcher:
             staged = Path(staging) / path.name
             with h5py.File(staged, "w") as f:
                 f.attrs.update(schema="gutdecoder.cell_centered.v1", padding_value=self.padding_value)
-                images = f.create_dataset("img", (len(self), out, out, 3), dtype="u1",
-                                          chunks=(1, out, out, 3))
-                images.attrs["patch_size_target"] = out
-                images.attrs["patch_size_native"] = size
+                if coords_only:
+                    from gutdecoder.reader.patch_storage import check_images, image_attrs
+                    f.attrs.update(image_attrs(image_path, image_key), patch_reader="cell_centered")
+                    owner = f
+                else:
+                    owner = images = f.create_dataset("img", (len(self), out, out, 3), dtype="u1",
+                                                      chunks=(1, out, out, 3))
+                owner.attrs["patch_size_target"] = out
+                owner.attrs["patch_size_native"] = size
                 if self.name is not None:
-                    images.attrs["name"] = str(self.name)
+                    owner.attrs["name"] = str(self.name)
                 coords = f.create_dataset("coords", data=self.coords - size // 2)
                 coords.attrs.update(coordinate_convention="top_left", patch_size=size,
                                     coordinate_space="native_pixels")
@@ -143,7 +159,10 @@ class CellCenteredPatcher:
                 f.create_dataset("barcode", data=barcodes.astype(object).reshape(-1, 1),
                                  dtype=h5py.string_dtype("utf-8"))
                 f["barcodes"] = f["barcode"]
-                for i, (patch, _, _) in enumerate(self):
-                    images[i] = patch
+                if not coords_only:
+                    for i, (patch, _, _) in enumerate(self):
+                        images[i] = patch
+            if coords_only:
+                check_images(staged, self.crop, n=16)
             staged.replace(path)
         return path

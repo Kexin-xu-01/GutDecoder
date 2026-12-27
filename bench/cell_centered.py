@@ -65,6 +65,8 @@ def main(argv=None):
     prepare.add_argument("--n-folds", type=int)
     prepare.add_argument("--seed", type=int, default=42)
     prepare.add_argument("--overwrite", action="store_true")
+    prepare.add_argument("--coords-only", action="store_true",
+                         help="Store patch coordinates, not images; patches are read from the Zarr store when needed")
     train = commands.add_parser("train", help="Embed cells and train regressors")
     train.add_argument("dataset_dir")
     train.add_argument("results_dir")

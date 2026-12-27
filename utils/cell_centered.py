@@ -13,6 +13,7 @@ import tempfile
 import numpy as np
 
 from gutdecoder.reader.cell_patching import CellCenteredPatcher, extract_spatial_positions
+from gutdecoder.reader.patch_storage import spatialdata_image
 from gutdecoder.utils.split_plan import round_robin_plan, write_plan
 
 
@@ -23,12 +24,15 @@ def _sample_name(name):
 
 
 def prepare_cell_sample(image, adata, output_dir, sample_id, *, target_patch_size=32,
-                        size_subset=None, seed=42, padding_value=0, overwrite=False):
+                        size_subset=None, seed=42, padding_value=0, overwrite=False,
+                        coords_only=False, image_path=None, image_key=None):
     """Write paired patches and expression without normalizing counts.
 
     ``image`` is native-resolution RGB HWC; ``adata.obsm['spatial']`` contains
     matching native (x, y) cell centres. Existing observation names are retained
     verbatim as patch barcodes. Only one patch is materialized at a time.
+    ``coords_only=True`` stores no images; patches are then read from ``image_path``, a slide
+    file or a SpatialData Zarr store (with ``image_key``) holding the same pixels as ``image``.
     """
     sample_id = _sample_name(sample_id)
     if adata.n_obs == 0 or not adata.obs_names.is_unique or not adata.var_names.is_unique:
@@ -53,7 +57,8 @@ def prepare_cell_sample(image, adata, output_dir, sample_id, *, target_patch_siz
     # Build both outputs successfully before publishing either one.
     with tempfile.TemporaryDirectory(prefix=".cell-sample-", dir=output_dir) as staging:
         staged = Path(staging)
-        patcher.to_h5(staged / "patches.h5", expression.obs_names)
+        patcher.to_h5(staged / "patches.h5", expression.obs_names, coords_only=coords_only,
+                      image_path=image_path, image_key=image_key)
         expression.write_h5ad(staged / "expression.h5ad")
         (staged / "patches.h5").replace(patch_path)
         (staged / "expression.h5ad").replace(expr_path)
@@ -69,7 +74,8 @@ def prepare_spatialdata_sample(sdata, output_dir, sample_id, *, table_key="anucl
     The expression table defines cell order, never the challenge split table.
     All requested labels must exist. This function does not alter the input.
     The label image is materialized to calculate centroids; the RGB image stays
-    lazy where the underlying array supports slicing.
+    lazy where the underlying array supports slicing. With ``coords_only=True``
+    pass the Zarr store as ``image_path``.
     """
     expression = sdata[table_key].copy()
     if expression.obs[cell_id_col].duplicated().any():
@@ -78,14 +84,10 @@ def prepare_spatialdata_sample(sdata, output_dir, sample_id, *, table_key="anucl
         expression.var_names = expression.var[gene_symbol_col].astype(str).values
     expression.obsm["spatial"] = extract_spatial_positions(
         sdata, expression.obs[cell_id_col], label_key=label_key)
-    image = sdata[image_key]
-    if hasattr(image, "dims"):
-        image = image.transpose("y", "x", "c").data
-    else:
-        # Notebook SpatialData images are CHW. Array-based HWC users should
-        # call prepare_cell_sample directly to avoid ambiguous dimensions.
-        image = np.moveaxis(image, 0, -1)
-    return prepare_cell_sample(image, expression, output_dir, sample_id, **kwargs)
+    # Notebook SpatialData images are CHW. Array-based HWC users should
+    # call prepare_cell_sample directly to avoid ambiguous dimensions.
+    image = spatialdata_image(sdata, image_key)
+    return prepare_cell_sample(image, expression, output_dir, sample_id, image_key=image_key, **kwargs)
 
 
 def create_cell_splits(dataset_dir, sample_ids=None, *, groups=None, n_folds=None, seed=42):
@@ -154,8 +156,10 @@ def prepare_cell_centered_dataset(data_dir, output_dir, sample_ids=None, *, grou
         raise FileExistsError("Move existing split CSVs aside before preparing the dataset")
     records, common = [], None
     for sid in ids:
-        sdata = sd.read_zarr(str(data_dir / f"{sid}.zarr"))
-        record = prepare_spatialdata_sample(sdata, output_dir, sid, seed=seed, **kwargs)
+        store = data_dir / f"{sid}.zarr"
+        sdata = sd.read_zarr(str(store))
+        source = {"image_path": store} if kwargs.get("coords_only") else {}
+        record = prepare_spatialdata_sample(sdata, output_dir, sid, seed=seed, **source, **kwargs)
         records.append(record)
         expression = ad.read_h5ad(record["expr_path"], backed="r")
         try:

@@ -32,6 +32,7 @@ from huggingface_hub import snapshot_download
 
 from gutdecoder.bench.st_dataset import load_adata
 from gutdecoder.bench.trainer import train_test_reg
+from gutdecoder.reader.patch_storage import CoordsPatchDataset, has_images
 from gutdecoder.utils.workflow_config import coerce_bool
 from hest.bench.utils.file_utils import (read_assets_from_h5, save_hdf5,
                                          save_pkl)
@@ -409,7 +410,8 @@ def _load_split_assets(train_df, test_df, args, bench_data_root, embedding_dir,
 
 def _extract_sample_embeddings(tile_h5_path, embed_path, encoder, args, device):
     """Extract one sample using the existing transforms, order, and precision."""
-    dataset = H5PatchDataset(tile_h5_path, img_transform=encoder.eval_transforms)
+    dataset_class = H5PatchDataset if has_images(tile_h5_path) else CoordsPatchDataset
+    dataset = dataset_class(tile_h5_path, img_transform=encoder.eval_transforms)
     loader = torch.utils.data.DataLoader(
         dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers,
     )

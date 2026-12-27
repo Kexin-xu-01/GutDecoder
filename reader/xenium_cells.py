@@ -311,7 +311,7 @@ def _cells_inside(adata, height, width, img_path, what):
 def _write_cell_sample(adata, experiment, experiment_dir, img_path, out_dir, *, kind, name, sample_id,
                        alignment_csv, rules, target_patch_size, target_pixel_size, he_pixel_size,
                        min_counts, padding_value, link_image, plot, overwrite, extra_meta,
-                       sample_meta=None, drop_unlabelled=False) -> dict:
+                       sample_meta=None, drop_unlabelled=False, coords_only=False) -> dict:
     """Shared writer: crop, filter, patch and publish one HEST-layout cell sample folder."""
     out_dir = Path(out_dir)
     name = name or out_dir.name
@@ -389,7 +389,8 @@ def _write_cell_sample(adata, experiment, experiment_dir, img_path, out_dir, *, 
         # Build every output before publishing any of them.
         with tempfile.TemporaryDirectory(prefix=".xenium-cells-", dir=out_dir) as staging:
             staged = Path(staging)
-            patcher.to_h5(staged / "patches.h5", adata.obs_names)
+            patcher.to_h5(staged / "patches.h5", adata.obs_names, coords_only=coords_only,
+                          image_path=Path(img_path).resolve() if coords_only else None)
             adata.write_h5ad(staged / "aligned_adata.h5ad")
             (staged / "metrics.json").write_text(json.dumps(metrics, indent=2, default=str) + "\n")
             (staged / "patches.h5").replace(patch_path)
@@ -444,6 +445,7 @@ def build_xenium_cell_sample(
     plot: bool = True,
     overwrite: bool = False,
     extra_meta: dict | None = None,
+    coords_only: bool = False,
 ) -> dict:
     """Write one cell-level expression sample (HEST layout) from a Xenium experiment and its H&E.
 
@@ -466,6 +468,8 @@ def build_xenium_cell_sample(
     he_pixel_size : H&E microns per pixel; estimated from the alignment when None.
     min_counts : drop cells with fewer total counts (zero-count cells break library-size
         normalisation in the benchmark).
+    coords_only : do not store patch images; they are cropped from ``img_path`` when the patches
+        are embedded, so the slide must stay in place (``gutdecoder.reader.patch_storage``).
     """
     experiment = read_xenium_experiment(experiment_dir)
     adata = load_xenium_cells(experiment_dir, alignment_csv)
@@ -474,7 +478,7 @@ def build_xenium_cell_sample(
         sample_id=sample_id, alignment_csv=alignment_csv, rules=rules, target_patch_size=target_patch_size,
         target_pixel_size=target_pixel_size, he_pixel_size=he_pixel_size, min_counts=min_counts,
         padding_value=padding_value, link_image=link_image, plot=plot, overwrite=overwrite,
-        extra_meta=extra_meta, sample_meta={"cell_source": "xenium"})
+        extra_meta=extra_meta, sample_meta={"cell_source": "xenium"}, coords_only=coords_only)
 
 
 def build_cell_label_sample(
@@ -498,6 +502,7 @@ def build_cell_label_sample(
     plot: bool = True,
     overwrite: bool = False,
     extra_meta: dict | None = None,
+    coords_only: bool = False,
 ) -> dict:
     """Write one cell-type sample (HEST layout) from a labelled segmentation, e.g. Baysor.
 
@@ -520,7 +525,8 @@ def build_cell_label_sample(
         sample_id=sample_id, alignment_csv=alignment_csv, rules=rules, target_patch_size=target_patch_size,
         target_pixel_size=target_pixel_size, he_pixel_size=he_pixel_size, min_counts=None,
         padding_value=padding_value, link_image=link_image, plot=plot, overwrite=overwrite,
-        extra_meta=extra_meta, sample_meta=meta, drop_unlabelled=not keep_unlabelled)
+        extra_meta=extra_meta, sample_meta=meta, drop_unlabelled=not keep_unlabelled,
+        coords_only=coords_only)
 
 
 def _cell(row, col):
@@ -660,6 +666,8 @@ def main(argv=None):
     parser.add_argument("--target-pixel-size", type=float, default=None,
                         help="Microns per output pixel; default keeps native H&E resolution")
     parser.add_argument("--min-counts", type=int, default=1, help="Expression samples only")
+    parser.add_argument("--coords-only", action="store_true",
+                        help="Store patch coordinates, not images; patches are read from the slide when needed")
     parser.add_argument("--no-plot", action="store_true")
     parser.add_argument("--no-link-image", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
@@ -676,7 +684,7 @@ def main(argv=None):
         column_kwargs={"h5ad_col": args.h5ad_col}, annotation_col=args.annotation_col,
         keep_unlabelled=args.keep_unlabelled, target_patch_size=args.target_patch_size,
         target_pixel_size=args.target_pixel_size, min_counts=args.min_counts,
-        plot=not args.no_plot, link_image=not args.no_link_image)
+        plot=not args.no_plot, link_image=not args.no_link_image, coords_only=args.coords_only)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ import h5py
 from pathlib import Path
 import json
 import tempfile
+from gutdecoder.reader.patch_storage import PatchImages, drop_images
 from gutdecoder.utils.artifacts import patch_is_complete
 from gutdecoder.config import XENIUM_DATA_ROOT
 import matplotlib.pyplot as plt
@@ -30,6 +31,7 @@ def patch_hest_samples(
     target_pixel_size: float = 0.5,
     threshold: float = 0.15,
     verbose: int = 1,
+    coords_only: bool = False,
 ):
     """
     Extract H&E patches for Xenium-format HEST samples and save under
@@ -42,6 +44,12 @@ def patch_hest_samples(
           aligned_cells.h5ad
           metrics.json (optional)
           tissue_seg/                 (optional; used as mask if present)
+
+    With coords_only=True the saved .h5 has no images: patches are read from
+    aligned_fullres_HE.tif when they are embedded, so keep the sample folder in place. HEST
+    writes the images to a temporary file first; they are compared with patches re-read from
+    the slide and then discarded. Samples already patched are skipped as usual; shrink those
+    with ``python -m gutdecoder.reader.patch_storage``.
     """
     root = Path(root)
     settings = dict(target_patch_size=target_patch_size, target_pixel_size=target_pixel_size, threshold=threshold)
@@ -63,7 +71,7 @@ def patch_hest_samples(
             continue
 
         patch_path = sample_dir / "patches" / f"{sample_id}.h5"
-        if patch_is_complete(patch_path, settings):
+        if patch_is_complete(patch_path, settings, require_images=not coords_only):
             if verbose:
                 logger.info(f"Skipping {sample_id}: validated existing patch file {patch_path}")
             continue
@@ -111,6 +119,9 @@ def patch_hest_samples(
                         handle["coords"].attrs["savetodir"] = str(sample_patches_dir)
                 if not patch_is_complete(staged_patch, settings):
                     raise ValueError(f"Incomplete patch output: {staged_patch}")
+                if coords_only:
+                    drop_images(staged_patch, sample_dir=sample_dir, src_pixel_size=st.pixel_size,
+                                target_pixel_size=target_pixel_size, n_check=64)
                 staged_patch.replace(patch_save_path)
                 staged_vis = Path(staging) / f"{sample_id}_patch_vis.png"
                 if staged_vis.exists():
@@ -156,7 +167,7 @@ def count_patches(root, save_csv=None):
         for h5_file in patches_dir.glob("*.h5"):
             sample_id = sample_dir.name  # folder name is sample ID
             with h5py.File(h5_file, "r") as f:
-                num_patches = f["img"].shape[0]
+                num_patches = f["img" if "img" in f else "coords"].shape[0]
             results.append({"sample_id": sample_id, "num_patches": num_patches})
 
     df = pd.DataFrame(results).sort_values("sample_id")
@@ -200,7 +211,7 @@ def visualise_patch_block(
     jpeg_path = Path(jpeg_path)
 
     # Load minimal H5 metadata (NO full arrays)
-    with h5py.File(h5_file_path, "r") as f:
+    with h5py.File(h5_file_path, "r") as f, PatchImages(h5_file_path) as images:
         # coords: accept several common keys
         if "coords" in f:
             coords = f["coords"][...]            # (N, 2) top-left (x, y) at FULL-RES pixels
@@ -209,8 +220,8 @@ def visualise_patch_block(
         else:
             raise KeyError("No 'coords' or 'xy' dataset in the H5 file.")
 
-        # patch size from img dataset shape (N, H, W, [C])
-        ish = f["img"].shape
+        # patch size from image shape (N, H, W, [C])
+        ish = images.shape
         patch_h, patch_w = int(ish[1]), int(ish[2])
 
         has_barcodes = "barcode" in f
@@ -306,7 +317,7 @@ def visualise_patch_block(
                 ax = plt.subplot(block_size, block_size, j * block_size + i + 1)
                 if k < len(chosen_indices):
                     idx = int(chosen_indices[k])
-                    patch = f["img"][idx]  # read only this patch
+                    patch = images[idx]  # read only this patch
                     ax.imshow(patch)
                     if has_barcodes:
                         b = barcodes_ds[idx]
@@ -392,17 +403,18 @@ def visualise_first_n_patches(h5_file_path, wsi_path=None, max_patches=20, highl
     h5_file_path = Path(h5_file_path)
     
     with h5py.File(h5_file_path, "r") as f:
-        patches = f["img"][:]         # shape: (num_patches, H, W, C)
         coords = f["coords"][:]       # shape: (num_patches, 2) top-left x, y
         barcodes = f["barcode"][:]    # barcodes (optional)
 
-    num_patches = patches.shape[0]
+    num_patches = coords.shape[0]
     logger.info(f"Loaded {num_patches} patches, showing first {min(max_patches, num_patches)}")
 
     # 1️⃣ Show a few patches
     n_show = min(max_patches, num_patches)
     ncols = min(5, n_show)
     nrows = (n_show + ncols - 1) // ncols
+    with PatchImages(h5_file_path) as images:
+        patches = [images[i] for i in range(n_show)]
     plt.figure(figsize=(3*ncols, 3*nrows))
     for i in range(n_show):
         plt.subplot(nrows, ncols, i+1)

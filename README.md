@@ -177,6 +177,35 @@ create_cell_label_dataset("eval/data/XeniumPR1_celltype", "xenium_data/XeniumPR1
                           prefix="XeniumPR", slide_subdirs=["slide1"])
 ```
 
+### Storing patch coordinates instead of images
+
+By default patch files store every image (`img`), as before. With `coords_only=True`
+(`--coords-only` on the command line) they keep only coordinates, barcodes and the slide path,
+like TRIDENT, and patches are cropped from the slide while they are embedded. The crops come from the
+same code, so pixels are identical; this is checked on a sample of patches when the file is
+written. Benchmark, classification and `evaluate` accept both kinds of file.
+
+```python
+patch_hest_samples(root, coords_only=True)                             # HEST pseudo-spot patches
+process_xenium_directory(sample_ids=["XeniumPR1S1ROI1"], coords_only=True)  # Xenium cells
+```
+
+```bash
+python -m gutdecoder.reader.xenium_cells XeniumPR1S1ROI1 --coords-only
+python -m gutdecoder.bench.cell_centered prepare raw_zarr/ eval/broad_cells/ --coords-only
+
+# existing patch files: compare every patch with the slide, then drop the images
+python -m gutdecoder.reader.patch_storage xenium_data/XeniumPR1/slide1/*/patches/*.h5 --output-dir coords_only/
+python -m gutdecoder.reader.patch_storage xenium_data/XeniumPR1/slide1/*/patches/*.h5 --in-place
+```
+
+- Keep the slide (and, for HEST patches, the sample folder) where it is: its absolute path is stored
+  in the file's `image_path` attribute. A missing slide, or one whose file size changed, raises an error.
+- `patch_hest_samples` still needs temporary space for one sample's images, because HEST writes them
+  before they are dropped.
+- Embedding reads the slide, so it can be slower; raise `num_workers` if needed.
+- HEST's own `H5PatchDataset` needs `img` and cannot read coords-only files.
+
 ### Stain normalisation
 
 ```python
