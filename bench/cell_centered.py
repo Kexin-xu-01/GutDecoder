@@ -78,11 +78,33 @@ def main(argv=None):
     train.add_argument("--device")
     train.add_argument("--seed", type=int, default=1)
     train.add_argument("--overwrite", action="store_true")
+    classify = commands.add_parser("classify", help="Embed cells and classify cell types")
+    classify.add_argument("dataset_dir")
+    classify.add_argument("results_dir")
+    classify.add_argument("--label-col", default="cell_type")
+    classify.add_argument("--encoder", default="resnet50")
+    classify.add_argument("--weights-root", default="eval/fm_v1")
+    classify.add_argument("--embed-dir")
+    classify.add_argument("--method", choices=["logistic", "knn", "mlp"], default="logistic")
+    classify.add_argument("--no-class-weight", dest="class_weight", action="store_const", const=None,
+                          default="balanced", help="Do not reweight classes by inverse frequency")
+    classify.add_argument("--min-cells-per-class", type=int, default=10)
+    classify.add_argument("--max-train-per-class", type=int)
+    classify.add_argument("--dimreduce", choices=["PCA"])
+    classify.add_argument("--latent-dim", type=int, default=256)
+    classify.add_argument("--batch-size", type=int, default=256)
+    classify.add_argument("--num-workers", type=int, default=0)
+    classify.add_argument("--device")
+    classify.add_argument("--seed", type=int, default=1)
+    classify.add_argument("--overwrite", action="store_true")
     args = vars(parser.parse_args(argv))
     command = args.pop("command")
     if command == "prepare":
         from gutdecoder.utils.cell_centered import prepare_cell_centered_dataset
         return prepare_cell_centered_dataset(**args)
+    if command == "classify":
+        from gutdecoder.bench.cell_classification import classify_cell_types
+        return classify_cell_types(**args)
     return train_cell_centered(**args)
 
 

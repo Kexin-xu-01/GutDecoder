@@ -245,3 +245,34 @@ the challenge targets are already normalized. For raw counts, explicitly set
 follow the existing benchmark layout; `custom_encoder` accepts an initialized
 GutDecoder inference encoder for offline use. Tissue sections from one patient
 should always share a group when reporting patient-level generalization.
+
+### Cell-type classification from cell-centred patches
+
+With cell labels in the expression tables, each cell-centred patch is a classification example.
+These labels come from `obs['cell_type']`, which the Xenium reader fills from the labelled
+h5ad. A patch's label is `obs[label_col]` of `adata/<sample>.h5ad` for the same barcode.
+Classification uses the same dataset folder, split CSVs and cached embeddings as the
+expression benchmark.
+
+```bash
+python -m gutdecoder.bench.cell_centered classify eval/data/XeniumPR11_cell results/cell_types/ \
+  --encoder uni_v2 --weights-root eval/fm_v1 --label-col cell_type --method logistic
+```
+
+```python
+from gutdecoder.bench.cell_classification import classify_cell_types
+
+classify_cell_types("eval/data/XeniumPR11_cell", "results/cell_types", encoder="uni_v2",
+                    label_col="niches_ENS_split", max_train_per_class=20000)
+```
+
+- `--method` is `logistic` (the default; standardised embeddings with class-balanced weights),
+  `knn` or `mlp`. `--dimreduce PCA` adds PCA before the classifier.
+- Unlabelled cells are skipped. Classes with fewer than `--min-cells-per-class` training cells
+  are dropped from that split, and test cells of classes the model has not seen are counted
+  but not scored.
+- Each `split<i>/` holds `model.pkl` (pipeline and class order), `predictions.csv` (barcode,
+  true label, prediction and per-class probabilities) and `results.json` (accuracy, balanced
+  accuracy, macro/weighted F1, macro one-vs-rest AUROC, per-class metrics and the confusion
+  matrix). `results_kfold.json` gives the mean and std over splits, per-class F1 and the summed
+  confusion matrix.
