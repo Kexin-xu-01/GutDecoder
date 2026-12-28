@@ -104,6 +104,19 @@ Each run gets its own `run_<time>/` folder with the same files as an expression 
 - `inference_dump.pkl`: `preds_all` holds class probabilities, `targets_all` the true class (0/1 per class),
   and `classes` names the columns
 
+Plot a run into its `plots/` folder, as `generate_all_plots` does for expression runs:
+
+```python
+from gutdecoder.vis.classification import generate_classification_plots
+
+generate_classification_plots(run_dir)   # encoder=... to show another model than the best macro F1
+```
+
+It writes the counterparts of the expression plots with F1 instead of Pearson (`model_comparison`,
+`class_barplot`, `per_sample`, `per_sample_by_<metadata>`, `f1_vs_<metadata>`, `pred/<sample>.pdf`) and
+`confusion_matrix`, `precision_recall`, `per_sample_class_f1`, `per_sample_outcome`, `class_separation` and
+`spatial_overview`, plus `plots.pdf` with all of them. See `vis/classification.py` for what each one shows.
+
 ### Predict expression on new slides
 
 ```python
