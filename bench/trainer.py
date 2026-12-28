@@ -173,7 +173,8 @@ def _train_mlp_torch(X_train, X_test, y_train):
     criterion = nn.MSELoss()
     loader = DataLoader(
         TensorDataset(torch.tensor(X_tr), torch.tensor(y_tr)),
-        batch_size=128, shuffle=True, drop_last=True,
+        # Dropping the only batch of a small training set would leave the network untrained.
+        batch_size=128, shuffle=True, drop_last=len(X_tr) > 128,
     )
     net.train()
     for epoch in range(40):

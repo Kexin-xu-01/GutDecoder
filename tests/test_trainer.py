@@ -20,6 +20,17 @@ def test_mlp_torch_learns_linear_signal():
         assert np.corrcoef(preds[:, j], y_test[:, j])[0, 1] > 0.8
 
 
+def test_mlp_torch_trains_on_less_than_one_batch():
+    torch.manual_seed(0)
+    X = np.random.default_rng(0).normal(size=(100, 4)).astype(np.float32)
+    y = X[:, :2] * 3
+
+    preds, _ = _train_mlp_torch(X, X, y)  # an untrained network would not fit its own training rows
+
+    for j in range(2):
+        assert np.corrcoef(preds[:, j], y[:, j])[0, 1] > 0.8
+
+
 def test_saved_mlp_torch_predicts_on_the_original_scale(tmp_path):
     import joblib
     from gutdecoder.inference.inference import predict_and_aggregate_models
