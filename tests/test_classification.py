@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from gutdecoder.bench.cell_classification import classification_metrics, read_patch_labels
+from gutdecoder.bench.classification import classification_metrics, load_predictions, read_patch_labels
 
 
 def _sample_adata(labels, xs):
@@ -43,7 +43,7 @@ def test_metrics_cover_absent_classes():
 def test_classification_roundtrip_with_tiny_encoder(tmp_path):
     torch = pytest.importorskip("torch")
     import joblib
-    from gutdecoder.bench.cell_classification import classify_cell_types
+    from gutdecoder.bench.classification import classify_patches
     from gutdecoder.utils.cell_centered import create_cell_splits, prepare_cell_sample
 
     # Bright left half = class A, dark right half = class B; one unlabelled cell per sample.
@@ -68,17 +68,60 @@ def test_classification_roundtrip_with_tiny_encoder(tmp_path):
             return images.mean(dim=(2, 3))
 
     out = tmp_path / "cls"
-    summary = classify_cell_types(dataset, out, custom_encoder=TinyEncoder(), device="cpu",
+    summary = classify_patches(dataset, out, custom_encoder=TinyEncoder(), device="cpu",
                                   min_cells_per_class=1, batch_size=4)
-    assert summary["accuracy"]["mean"] == pytest.approx(1.0)
-    assert len(summary["accuracy"]["per_split"]) == 3
-    preds = pd.read_csv(out / "split0" / "predictions.csv")
+    assert summary["accuracy_mean"] == pytest.approx(1.0)
+    assert len(summary["accuracy_per_split"]) == 3
+    preds = load_predictions(out / "split0")
     assert len(preds) == 6 and set(preds.columns) >= {"sample_id", "barcode", "label", "pred", "prob_A", "prob_B"}
     assert (preds["label"] == preds["pred"]).all()
     bundle = joblib.load(out / "split0" / "model.pkl")
     assert bundle["classes"] == ["A", "B"] and bundle["label_col"] == "cell_type"
     results = json.loads((out / "split0" / "results.json").read_text())
-    assert results["n_train"] == 12 and results["n_test"] == 6
+    counts = json.loads((out / "split0" / "summary.json").read_text())
+    assert counts["n_train"] == 12 and counts["n_test"] == 6
+    assert set(counts) > set(results)
+
+
+def test_run_folder_matches_expression_benchmark(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from gutdecoder.bench import benchmark
+    from gutdecoder.bench.classification import benchmark_classification
+    from gutdecoder.bench.cpath_model_zoo import inference_models
+    from gutdecoder.utils.cell_centered import create_cell_splits
+
+    _tiny_dataset(tmp_path / "d", 3)
+    create_cell_splits(tmp_path / "d")
+
+    def factory(name):
+        if name == "broken":
+            raise RuntimeError("no such encoder")
+        return lambda weights: _tiny_encoder(torch, [])
+    monkeypatch.setattr(inference_models, "inf_encoder_factory", factory)
+    monkeypatch.setattr(benchmark, "get_bench_weights", lambda root, name: None)
+    run, perfs, failed = benchmark_classification(
+        tmp_path / "d", tmp_path / "classification_results", ["enc1", "broken", "enc2"], device="cpu",
+        embed_dir=tmp_path / "emb", min_cells_per_class=1, keep_classes=["A"], other_label="rest")
+    assert run.name.startswith("run_") and failed == [("d", "broken")]
+    assert {p.name for p in run.iterdir()} == {"d", "dataset_results.csv", "dataset_results.json"}
+    assert {p.name for p in (run / "d" / "enc1" / "split0").iterdir()} == {
+        "config.json", "results.json", "summary.json", "model.pkl", "inference_dump.pkl", "benchmark_manifest.json"}
+    assert (run / "d" / "enc1" / "results_kfold.json").is_file()
+    # Both encoders share the true classes: one file per split.
+    assert len(list((run / "d" / "_targets").glob("*.npy"))) == 3
+    names = [r["encoder_name"] for r in json.loads((run / "d" / "enc_results.json").read_text())["results"]]
+    assert sorted(names) == ["enc1", "enc2"]
+    table = pd.read_csv(run / "dataset_results.csv")
+    assert {"dataset", "metric", "enc1_mean", "enc1_std"} <= set(table.columns)
+    preds = load_predictions(run / "d" / "enc2" / "split0")
+    assert set(preds["label"]) == {"A", "rest"} and (preds["label"] == preds["pred"]).all()
+    assert json.loads((run / "d" / "enc1" / "split0" / "config.json").read_text())["keep_classes"] == ["A"]
+
+
+def test_load_predictions_reads_old_csv(tmp_path):
+    old = pd.DataFrame({"sample_id": ["s"], "barcode": ["b"], "label": ["A"], "pred": ["B"], "prob_A": [.2], "prob_B": [.8]})
+    old.to_csv(tmp_path / "predictions.csv", index=False)
+    pd.testing.assert_frame_equal(load_predictions(tmp_path), old)
 
 
 def _tiny_dataset(dataset, size, n=30):
@@ -108,21 +151,21 @@ def _tiny_encoder(torch, calls):
 def test_mlp_classifies_string_labels(tmp_path):
     torch = pytest.importorskip("torch")
     import joblib
-    from gutdecoder.bench.cell_classification import classify_cell_types
+    from gutdecoder.bench.classification import classify_patches
     from gutdecoder.utils.cell_centered import create_cell_splits
 
     _tiny_dataset(tmp_path / "d", 3)
     create_cell_splits(tmp_path / "d")
-    classify_cell_types(tmp_path / "d", tmp_path / "out", custom_encoder=_tiny_encoder(torch, []),
+    classify_patches(tmp_path / "d", tmp_path / "out", custom_encoder=_tiny_encoder(torch, []),
                         device="cpu", method="mlp", min_cells_per_class=1)
-    assert set(pd.read_csv(tmp_path / "out" / "split0" / "predictions.csv")["pred"]) <= {"A", "B"}
+    assert set(load_predictions(tmp_path / "out" / "split0")["pred"]) <= {"A", "B"}
     assert joblib.load(tmp_path / "out" / "split0" / "model.pkl")["classes"] == ["A", "B"]
 
 
 def test_saved_embeddings_are_checked_against_the_patches(tmp_path, monkeypatch):
     torch = pytest.importorskip("torch")
     from gutdecoder.bench import benchmark
-    from gutdecoder.bench.cell_classification import classify_cell_types
+    from gutdecoder.bench.classification import classify_patches
     from gutdecoder.bench.cpath_model_zoo import inference_models
     from gutdecoder.utils.cell_centered import create_cell_splits
 
@@ -132,7 +175,7 @@ def test_saved_embeddings_are_checked_against_the_patches(tmp_path, monkeypatch)
 
     def run():
         calls.clear()
-        classify_cell_types(dataset, tmp_path / "out", encoder="tiny", device="cpu", min_cells_per_class=1)
+        classify_patches(dataset, tmp_path / "out", encoder="tiny", device="cpu", min_cells_per_class=1)
         return set(calls)
 
     _tiny_dataset(dataset, 3)

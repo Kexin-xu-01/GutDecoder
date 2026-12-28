@@ -84,7 +84,7 @@ def main(argv=None):
     train.add_argument("--device")
     train.add_argument("--seed", type=int, default=1)
     train.add_argument("--overwrite", action="store_true")
-    classify = commands.add_parser("classify", help="Embed cells and classify cell types")
+    classify = commands.add_parser("classify", help="Embed patches and classify them by a label")
     classify.add_argument("dataset_dir")
     classify.add_argument("results_dir")
     classify.add_argument("--label-col", default="cell_type")
@@ -109,8 +109,8 @@ def main(argv=None):
         from gutdecoder.utils.cell_centered import prepare_cell_centered_dataset
         return prepare_cell_centered_dataset(**args)
     if command == "classify":
-        from gutdecoder.bench.cell_classification import classify_cell_types
-        return classify_cell_types(**args)
+        from gutdecoder.bench.classification import classify_patches
+        return classify_patches(**args)
     return train_cell_centered(**args)
 
 

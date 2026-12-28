@@ -5,7 +5,7 @@ the mean log1p(CP10k) of a gene set, using library size over all genes and only 
 sample's patch file. ``write_binary_dataset`` turns a threshold on that score, and ``binarise_vars``
 a threshold on raw vars (e.g. per-patch niche cell counts), into a label-only dataset (linked
 patches, copied splits, obs-only h5ads) that
-``gutdecoder.bench.cell_classification.classify_cell_types`` can train on.
+``gutdecoder.bench.classification.classify_patches`` can train on.
 """
 from __future__ import annotations
 
@@ -108,7 +108,7 @@ def suggest_cutoffs(scores: pd.DataFrame, reference_group: str | None = None,
 
 
 def write_label_dataset(dataset_dir, out_dir, obs_by_sample: dict) -> None:
-    """Write a label-only copy of a prepared dataset for ``classify_cell_types``.
+    """Write a label-only copy of a prepared dataset for ``classify_patches``.
 
     Patches are symlinked and splits copied; ``adata/<sample>.h5ad`` holds only ``obs_by_sample[sample]``
     (index = patch barcodes). Refuses to touch an existing ``out_dir``.
