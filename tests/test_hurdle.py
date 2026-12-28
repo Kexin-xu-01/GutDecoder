@@ -1,7 +1,9 @@
 import joblib
 import numpy as np
 import pytest
+import torch
 from sklearn.decomposition import PCA
+from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -67,15 +69,67 @@ def test_rejects_targets_without_a_meaningful_zero(cls, bad):
         cls().fit(np.zeros((20, 3), dtype=np.float32), y)
 
 
-def test_alpha_is_the_ridge_penalty():
-    X_train, _, y_train, *_ = _data(n_train=300, n_test=5)
-    reg = HurdleRidge(alpha=7.0).fit(X_train, y_train)
-    assert [level.alpha for level in reg.levels_] == [7.0] * 3
+DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU"))]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("alpha", [None, 50.0])
+def test_batched_fit_equals_one_sklearn_model_per_gene(device, alpha):
+    rng = np.random.default_rng(1)
+    X_train, X_test, y_train, *_ = _data(n_train=1200, n_test=100)
+    scale = np.geomspace(0.05, 30, X_train.shape[1])  # PCA features have very different variances
+    X_train, X_test = X_train * scale + 2, X_test * scale + 2
+    rare = np.where(rng.random((1200, 2)) < [0.004, 0.05], 2.0 + rng.random((1200, 2)), 0)
+    separable = np.where(X_train[:, :1] > np.median(X_train[:, 0]), 1 + rng.random((1200, 1)), 0)
+    y_train = np.column_stack([y_train, rare, separable])
+
+    model = HurdleRidge(alpha=alpha, device=device).fit(X_train, y_train)
+    p, level = model.predict_parts(X_test)
+
+    scaler = StandardScaler().fit(X_train)
+    for i in range(y_train.shape[1]):
+        detected = y_train[:, i] > 0
+        logistic = LogisticRegression(C=1.0, tol=1e-10, max_iter=10000).fit(scaler.transform(X_train), detected)
+        np.testing.assert_allclose(p[:, i], logistic.predict_proba(scaler.transform(X_test))[:, 1], atol=1e-4)
+        if detected.sum() > X_train.shape[1]:
+            ridge = Ridge(alpha=model.alpha_, solver="cholesky").fit(X_train[detected], y_train[detected, i])
+            np.testing.assert_allclose(level[:, i], ridge.predict(X_test).clip(0), rtol=1e-6, atol=1e-6)
+        else:
+            np.testing.assert_allclose(level[:, i], y_train[detected, i].mean())
+
+
+def test_genes_do_not_depend_on_their_batch(monkeypatch):
+    from gutdecoder.bench import hurdle
+
+    X_train, X_test, y_train, *_ = _data(n_train=400, n_test=20)
+    together = HurdleRidge(alpha=1.0, device="cpu").fit(X_train, y_train).predict(X_test)
+    monkeypatch.setattr(hurdle, "_gene_batches", lambda genes, *args: [genes[i:i + 1] for i in range(len(genes))])
+    np.testing.assert_allclose(HurdleRidge(alpha=1.0, device="cpu").fit(X_train, y_train).predict(X_test), together,
+                               rtol=1e-6)
+
+
+def test_genes_the_batched_solver_cannot_fit_are_refitted(monkeypatch):
+    from gutdecoder.bench import hurdle
+
+    X_train, X_test, y_train, *_ = _data(n_train=400, n_test=20)
+    expected = HurdleRidge(alpha=1.0, device="cpu").fit(X_train, y_train).predict(X_test)
+    logistic, ridge = hurdle._fit_logistic_batch, hurdle._fit_ridge_batch
+
+    def failing_logistic(*args):
+        coef, converged = logistic(*args)
+        return coef * float("nan"), converged & False
+
+    def failing_ridge(*args):
+        coef, intercept, solved = ridge(*args)
+        return coef * float("nan"), intercept, solved & False
+
+    monkeypatch.setattr(hurdle, "_fit_logistic_batch", failing_logistic)
+    monkeypatch.setattr(hurdle, "_fit_ridge_batch", failing_ridge)
+    np.testing.assert_allclose(HurdleRidge(alpha=1.0, device="cpu").fit(X_train, y_train).predict(X_test), expected,
+                               rtol=1e-2, atol=1e-2)
 
 
 def test_mlp_seed_is_reproducible_and_leaves_global_state_alone():
-    import torch
-
     X_train, X_test, y_train, *_ = _data(n_train=300, n_test=20)
     state = torch.random.get_rng_state()
     first = HurdleMLP(random_state=3, epochs=2).fit(X_train, y_train).predict(X_test)

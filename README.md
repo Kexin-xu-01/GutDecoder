@@ -72,7 +72,8 @@ same scale as the other methods, so results, plots and `infer`/`evaluate` work a
 | `hurdle_mlp` | shared network, one output per gene | same network, second output per gene | `mlp_torch` |
 
 Targets must be non-negative with real zeros, so do not z-score them. In `hurdle_ridge`, genes detected in
-no more training rows than there are features use their mean level; the log lists them.
+no more training rows than there are features use their mean level; the log lists them. Genes are fitted
+in batches, on the GPU when there is one.
 
 For tuning and analysis, set `save_hurdle_parts: true` (`--save-hurdle-parts` in
 `bench.cell_centered train`). Each `split<i>/` then also gets:
@@ -80,6 +81,28 @@ For tuning and analysis, set `save_hurdle_parts: true` (`--save-hurdle-parts` in
 - `hurdle_parts.npz`: `p_detect`, `level` and `genes`; rows are in the order of `inference_dump.pkl`
 - `hurdle_metrics.json`: per-gene detection rate, AUROC and average precision of detection, and Pearson of
   the level on detected rows
+
+### Classify patches
+
+`bench/classification.py` trains a classifier on the same patch embeddings and splits. The label is any
+`obs` column of the dataset's `adata/<id>.h5ad`, such as a cell type or niche.
+
+```python
+from gutdecoder.bench.classification import benchmark_classification, load_predictions
+
+run_dir, results, failed = benchmark_classification(
+    "eval/data/<dataset>", "eval/classification_results", ["uni_v2", "virchow2"],
+    label_col="cell_type", embed_dir="eval/ST_data_emb")
+load_predictions(run_dir / "<dataset>" / "uni_v2" / "split0")   # sample_id, barcode, label, pred, prob_<class>
+```
+
+Each run gets its own `run_<time>/` folder with the same files as an expression run. Differences in content:
+
+- `results.json`, `results_kfold.json`: accuracy, balanced accuracy, macro/weighted F1, macro AUROC, per-class
+  metrics and confusion matrix instead of per-gene correlations
+- `enc_results.json`, `dataset_results.*`: encoders ranked by macro F1; the CSV has one row per metric
+- `inference_dump.pkl`: `preds_all` holds class probabilities, `targets_all` the true class (0/1 per class),
+  and `classes` names the columns
 
 ### Predict expression on new slides
 

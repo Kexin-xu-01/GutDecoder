@@ -89,6 +89,7 @@ def test_run_folder_matches_expression_benchmark(tmp_path, monkeypatch):
     from gutdecoder.bench.classification import benchmark_classification
     from gutdecoder.bench.cpath_model_zoo import inference_models
     from gutdecoder.utils.cell_centered import create_cell_splits
+    from gutdecoder.utils.inference_dump import load_inference_dump
 
     _tiny_dataset(tmp_path / "d", 3)
     create_cell_splits(tmp_path / "d")
@@ -107,8 +108,8 @@ def test_run_folder_matches_expression_benchmark(tmp_path, monkeypatch):
     assert {p.name for p in (run / "d" / "enc1" / "split0").iterdir()} == {
         "config.json", "results.json", "summary.json", "model.pkl", "inference_dump.pkl", "benchmark_manifest.json"}
     assert (run / "d" / "enc1" / "results_kfold.json").is_file()
-    # Both encoders share the true classes: one file per split.
-    assert len(list((run / "d" / "_targets").glob("*.npy"))) == 3
+    shared = [load_inference_dump(run / "d" / e / "split0" / "inference_dump.pkl")["targets_file"] for e in ("enc1", "enc2")]
+    assert shared[0] == shared[1] and shared[0].startswith("../../_targets/")
     names = [r["encoder_name"] for r in json.loads((run / "d" / "enc_results.json").read_text())["results"]]
     assert sorted(names) == ["enc1", "enc2"]
     table = pd.read_csv(run / "dataset_results.csv")

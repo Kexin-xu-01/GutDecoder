@@ -207,11 +207,10 @@ def _train_mlp_sklearn(X_train, X_test, y_train, random_state=0):
     return preds, reg
 
 
-def _train_hurdle_ridge(X_train, X_test, y_train, alpha, random_state, max_iter, genes=None):
+def _train_hurdle_ridge(X_train, X_test, y_train, alpha, genes=None):
     from gutdecoder.bench.hurdle import HurdleRidge
 
-    reg = HurdleRidge(alpha=alpha, random_state=random_state, max_iter=max_iter)
-    reg.fit(X_train, y_train, genes=genes)
+    reg = HurdleRidge(alpha=alpha).fit(X_train, y_train, genes=genes)
     return reg.predict(X_test), reg
 
 
@@ -306,7 +305,7 @@ def train_test_reg(X_train, X_test, y_train, y_test,
     elif method in ('mlp_sklearn', 'hurdle_mlp'):
         preds_all, reg = fn(X_train, X_test, y_train, random_state)
     elif method == 'hurdle_ridge':
-        preds_all, reg = fn(X_train, X_test, y_train, alpha, random_state, max_iter, genes)
+        preds_all, reg = fn(X_train, X_test, y_train, alpha, genes)
     else:  # mlp_torch
         preds_all, reg = fn(X_train, X_test, y_train)
 

@@ -8,6 +8,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 from loguru import logger
+from scipy.special import expit
 from scipy.stats import pearsonr
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import average_precision_score, roc_auc_score
@@ -40,65 +41,169 @@ class _HurdleBase:
         return p_detect * level
 
 
+def _gene_batches(genes, n_rows, n_columns, bytes_per_value, max_bytes=2e9):
+    """Split genes so that one (genes, rows, columns) array per batch stays below max_bytes."""
+    size = max(1, min(256, int(max_bytes // (n_rows * n_columns * bytes_per_value))))
+    return [genes[i:i + size] for i in range(0, len(genes), size)]
+
+
+def _fit_logistic_batch(A, A32, detected, tol=1e-7, max_iter=100):
+    """Logistic regression of each column of ``detected`` on A, whose last column is the intercept.
+
+    Minimises the same objective as sklearn's LogisticRegression(C=1): summed log loss plus half the
+    squared coefficients, intercept not penalised. Newton's method: the gradient is float64, so the
+    solution is accurate, while the much more expensive Hessian is float32.
+    Returns the (columns of A, genes) coefficients and which genes converged.
+    """
+    n_rows, n_columns = A.shape
+    penalty = torch.ones(n_columns, 1, dtype=A.dtype, device=A.device)
+    penalty[-1] = 0
+
+    def objective(eta, target, coef):
+        return (nn.functional.softplus(eta) - target * eta).sum(0) + 0.5 * (penalty * coef ** 2).sum(0)
+
+    coef = torch.zeros(n_columns, detected.shape[1], dtype=A.dtype, device=A.device)
+    coef[-1] = torch.logit(detected.mean(0))
+    converged = torch.zeros(detected.shape[1], dtype=torch.bool, device=A.device)
+    active = torch.arange(detected.shape[1], device=A.device)  # genes still being fitted
+    for _ in range(max_iter):
+        w, target = coef[:, active], detected[:, active]
+        eta = A @ w
+        prob = torch.sigmoid(eta)
+        gradient = A.T @ (prob - target) + penalty * w
+        done = gradient.abs().amax(0) <= tol * n_rows
+        converged[active[done]] = True
+        keep = ~done
+        if not keep.any():
+            break
+        active, w, target, eta, prob, gradient = (
+            active[keep], w[:, keep], target[:, keep], eta[:, keep], prob[:, keep], gradient[:, keep])
+
+        weighted = A32[None] * (prob * (1 - prob)).sqrt().T.to(A32.dtype)[:, :, None]
+        hessian = torch.bmm(weighted.transpose(1, 2), weighted).to(A.dtype)
+        hessian.diagonal(dim1=1, dim2=2).add_(penalty[:, 0])
+        factor, failed = torch.linalg.cholesky_ex(hessian)
+        solvable = failed == 0
+        if not solvable.all():  # leave these genes unconverged
+            active, w, target, eta, gradient, factor = (
+                active[solvable], w[:, solvable], target[:, solvable], eta[:, solvable],
+                gradient[:, solvable], factor[solvable])
+            if not len(active):
+                break
+        step = torch.cholesky_solve(gradient.T[:, :, None], factor)[:, :, 0].T
+
+        # Halve the step of any gene whose objective would increase.
+        eta_step = A @ step
+        before = objective(eta, target, w)
+        size = torch.ones(len(active), dtype=A.dtype, device=A.device)
+        for _ in range(30):
+            worse = ~(objective(eta - size * eta_step, target, w - size * step) <= before + 1e-10 * before.abs())
+            if not worse.any():
+                break
+            size[worse] /= 2
+        coef[:, active] = w - size * step
+    return coef, converged
+
+
+def _fit_ridge_batch(X, y, detected, alpha):
+    """Ridge with intercept for each gene on its detected rows only. X should be roughly centred.
+
+    Solves the normal equations exactly. ``y`` must be 0 where not detected.
+    Returns (features, genes) coefficients, intercepts and which genes were solved.
+    """
+    n = detected.sum(0)
+    x_mean, y_mean = X.T @ detected / n, y.sum(0) / n
+    masked = X[None] * detected.T[:, :, None]
+    gram = torch.bmm(masked.transpose(1, 2), masked)
+    del masked
+    gram -= n[:, None, None] * x_mean.T[:, :, None] * x_mean.T[:, None, :]
+    gram.diagonal(dim1=1, dim2=2).add_(alpha)
+    factor, failed = torch.linalg.cholesky_ex(gram)
+    right = X.T @ y - n * x_mean * y_mean
+    coef = torch.cholesky_solve(right.T[:, :, None], factor)[:, :, 0].T
+    solved = (failed == 0) & torch.isfinite(coef).all(0)
+    return coef, y_mean - (coef * x_mean).sum(0), solved
+
+
 class HurdleRidge(_HurdleBase):
     """Per gene: logistic regression for detection, ridge on detected rows for the level.
 
-    ``alpha`` is the ridge penalty; None uses the same rule as the plain ridge head.
+    Many genes are fitted at once, on the GPU when there is one. ``alpha`` is the ridge penalty;
+    None uses the same rule as the plain ridge head. The fitted model holds NumPy arrays only.
     """
 
-    def __init__(self, alpha=None, random_state=0, max_iter=1000):
+    def __init__(self, alpha=None, device=None):
         self.alpha = alpha
-        self.random_state = random_state
-        self.max_iter = max_iter
+        self.device = device
 
     def fit(self, X, y, genes=None):
-        X, y = np.asarray(X), _check_targets(y)
-        n_features, n_genes = X.shape[1], y.shape[1]
+        X, y = np.asarray(X, dtype=np.float64), _check_targets(y)
+        n_rows, n_features = X.shape
+        n_genes = y.shape[1]
         self.alpha_ = 100 / (n_features * n_genes) if self.alpha is None else self.alpha
-        logger.info(f"Using alpha: {self.alpha_}")
+        device = torch.device(self.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        logger.info(f"Using alpha: {self.alpha_}; fitting {n_genes} genes on {device}")
+        names = np.array([f"target_{i}" for i in range(n_genes)] if genes is None else genes, dtype=str)
         self.scaler_ = StandardScaler().fit(X)
         X_scaled = self.scaler_.transform(X)
+        detected = y > 0
+        n_detected = detected.sum(axis=0)
 
-        # Each entry is a fitted model, or a float when the value is the same for every row.
-        self.detectors_, self.levels_ = [], []
-        mean_level_genes = []
-        for i in tqdm(range(n_genes)):
-            detected = y[:, i] > 0
-            n_detected = int(detected.sum())
-            if n_detected in (0, len(y)):
-                self.detectors_.append(float(n_detected > 0))
-            else:
-                self.detectors_.append(
-                    LogisticRegression(C=1.0, solver="newton-cholesky", max_iter=self.max_iter)
-                    .fit(X_scaled, detected))
+        # Detection. An infinite intercept gives probability 0 or 1 for genes never or always detected.
+        self.detect_coef_ = np.zeros((n_features, n_genes))
+        self.detect_intercept_ = np.where(n_detected == 0, -np.inf, np.inf)
+        A = torch.tensor(np.column_stack([X_scaled, np.ones(n_rows)]), device=device)
+        A32 = A.float()
+        retry = []
+        varying = np.flatnonzero((n_detected > 0) & (n_detected < n_rows))
+        with tqdm(total=len(varying), desc="detection") as progress:
+            for batch in _gene_batches(varying, n_rows, n_features + 1, 4):
+                coef, converged = _fit_logistic_batch(
+                    A, A32, torch.tensor(detected[:, batch], dtype=torch.float64, device=device))
+                coef = coef.cpu().numpy()
+                self.detect_coef_[:, batch], self.detect_intercept_[batch] = coef[:-1], coef[-1]
+                retry.extend(batch[~converged.cpu().numpy()])
+                progress.update(len(batch))
+        del A, A32
+        for i in retry:
+            model = LogisticRegression(C=1.0, max_iter=1000).fit(X_scaled, detected[:, i])
+            self.detect_coef_[:, i], self.detect_intercept_[i] = model.coef_[0], model.intercept_[0]
+        if retry:
+            logger.warning(f"{len(retry)} detection models were refitted with sklearn: {list(names[retry][:20])}")
 
-            if n_detected == 0:
-                self.levels_.append(0.0)
-            elif n_detected <= n_features:
-                # Ridge with a small alpha would fit this few rows exactly, noise included.
-                self.levels_.append(float(y[detected, i].mean()))
-                mean_level_genes.append(str(genes[i]) if genes is not None else f"target_{i}")
-            else:
-                self.levels_.append(
-                    Ridge(solver="lsqr", alpha=self.alpha_, random_state=self.random_state,
-                          fit_intercept=True, max_iter=self.max_iter)
-                    .fit(X[detected], y[detected, i]))
-        if mean_level_genes:
+        # Level. With no more rows than features, ridge with a small alpha would fit the noise exactly.
+        self.level_coef_ = np.zeros((n_features, n_genes))
+        self.level_intercept_ = y.sum(axis=0, dtype=np.float64) / np.maximum(n_detected, 1)
+        use_mean = np.flatnonzero((n_detected > 0) & (n_detected <= n_features))
+        if len(use_mean):
             logger.warning(
-                f"{len(mean_level_genes)} of {n_genes} genes are detected in at most {n_features} training rows "
-                f"(the number of features), so their mean level is used: {mean_level_genes[:20]}")
+                f"{len(use_mean)} of {n_genes} genes are detected in at most {n_features} training rows "
+                f"(the number of features), so their mean level is used: {list(names[use_mean][:20])}")
+        X_mean = X.mean(axis=0)
+        X_centred = torch.tensor(X - X_mean, device=device)
+        retry = []
+        enough = np.flatnonzero(n_detected > n_features)
+        with tqdm(total=len(enough), desc="level") as progress:
+            for batch in _gene_batches(enough, n_rows, n_features, 8):
+                coef, intercept, solved = _fit_ridge_batch(
+                    X_centred, torch.tensor(y[:, batch], dtype=torch.float64, device=device),
+                    torch.tensor(detected[:, batch], dtype=torch.float64, device=device), self.alpha_)
+                coef = coef.cpu().numpy()
+                self.level_coef_[:, batch] = coef
+                self.level_intercept_[batch] = intercept.cpu().numpy() - X_mean @ coef
+                retry.extend(batch[~solved.cpu().numpy()])
+                progress.update(len(batch))
+        for i in retry:
+            model = Ridge(solver="lsqr", alpha=self.alpha_, max_iter=1000).fit(X[detected[:, i]], y[detected[:, i], i])
+            self.level_coef_[:, i], self.level_intercept_[i] = model.coef_, model.intercept_
+        if retry:
+            logger.warning(f"{len(retry)} level models were refitted with sklearn: {list(names[retry][:20])}")
         return self
 
     def predict_parts(self, X):
-        X = np.asarray(X)
-        X_scaled = self.scaler_.transform(X)
-        p_detect = np.empty((len(X), len(self.detectors_)))
-        level = np.empty_like(p_detect)
-        for i, (detector, regressor) in enumerate(zip(self.detectors_, self.levels_)):
-            p_detect[:, i] = (detector if isinstance(detector, float)
-                              else detector.predict_proba(X_scaled)[:, 1])
-            level[:, i] = regressor if isinstance(regressor, float) else regressor.predict(X)
-        return p_detect, np.clip(level, 0, None)
+        X = np.asarray(X, dtype=np.float64)
+        p_detect = expit(self.scaler_.transform(X) @ self.detect_coef_ + self.detect_intercept_)
+        return p_detect, np.clip(X @ self.level_coef_ + self.level_intercept_, 0, None)
 
 
 class HurdleMLP(_HurdleBase):
