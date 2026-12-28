@@ -117,6 +117,20 @@ It writes the counterparts of the expression plots with F1 instead of Pearson (`
 `confusion_matrix`, `precision_recall`, `per_sample_class_f1`, `per_sample_outcome`, `class_separation` and
 `spatial_overview`, plus `plots.pdf` with all of them. See `vis/classification.py` for what each one shows.
 
+### Limit neuron calls on neuron-free tissue
+
+`bench/hierarchical.py` classifies neuron niche / glia niche / other from embeddings that `bench/classification.py`
+has saved. It chooses the neuron cut-off on training samples only, so that false calls in every neuron-free training
+ROI stay within a cap. Variants (two stages, hard negatives, several patch sizes, spatial filtering) are compared on
+the same held-out patients:
+
+```bash
+python -m gutdecoder.bench.hierarchical --config <config.yaml>   # -> <run>/<dataset>/comparison.csv
+python -m gutdecoder.bench.niche_eval <run>/<dataset>/<encoder> --target "Neural niche (neuron-containing)"
+```
+
+The second command reports any classification run per ROI, with false calls on neuron-free ROIs.
+
 ### Predict expression on new slides
 
 ```python

@@ -56,6 +56,8 @@ def _parse_args(argv=None):
     parser.add_argument('--alpha', type=float)
     parser.add_argument('--kfold', action='store_true', default=None)
     parser.add_argument('--benchmark_encoders', action='store_true', default=None)
+    parser.add_argument('--embed_only', action='store_true', default=None,
+                        help='only extract (or reuse) tile embeddings of every sample; no fitting, no results folder')
     # --normalize is kept as an alias; the stored setting is still called `normalize`.
     parser.add_argument('--log_normalize', '--normalize', dest='normalize', type=coerce_bool,
                         metavar='{true,false}')
@@ -106,6 +108,8 @@ class BenchmarkConfig:
     alpha: Optional[float] = None
     kfold: bool = False
     benchmark_encoders: bool = False
+    embed_only: bool = False
+    # Only extract tile embeddings into embed_dataroot (cached for a later fitting run)
     normalize: bool = True
     library_size_normalize: bool = True
     save_hurdle_parts: bool = False
@@ -491,6 +495,48 @@ def _save_hurdle_parts(reg, X_test, y_test, genes, save_dir):
         json.dump(hurdle_metrics(p_detect, level, y_test, genes), f, indent=4)
 
 
+def _embed_samples(rows, args, model_name, embedding_dir, device, bench_data_root, custom_encoder,
+                   extract=True):
+    """Embed each (sample_id, patches_path) into embedding_dir/<sample_id>.h5 unless a current copy exists.
+    The encoder is loaded only when a sample needs it. With extract=False only checks the patch files."""
+    # A custom encoder can't be identified by name, so cached embeddings may be stale.
+    overwrite = args.overwrite or model_name == "custom_encoder"
+    encoder = None
+    for sample_id, patches_path in rows:
+        tile_h5_path = os.path.join(bench_data_root, patches_path)
+        assert os.path.isfile(tile_h5_path), f"Missing tile H5: {tile_h5_path}"
+        embed_path = os.path.join(embedding_dir, f"{sample_id}.h5")
+        if not extract:
+            continue
+        if not overwrite and embeddings_are_current(embed_path, tile_h5_path):
+            logger.info(f"Skipping {sample_id} as it already exists")
+            continue
+        if encoder is None:
+            encoder = (custom_encoder if model_name == "custom_encoder" else
+                       inf_encoder_factory(model_name)(get_bench_weights(args.weights_root, model_name)))
+            encoder.eval()
+            encoder.to(device)
+        _extract_sample_embeddings(tile_h5_path, embed_path, encoder, args, device)
+
+
+def embed_dataset(args, model_name, dataset_name, device, bench_data_root, custom_encoder=None):
+    """Extract (or reuse) the tile embeddings of every sample in the dataset's split CSVs, without
+    fitting. A later run with the same embed_dataroot finds them current and goes straight to fitting."""
+    split_dir = os.path.join(bench_data_root, "splits")
+    samples = {}
+    for name in sorted(os.listdir(split_dir)):
+        if name.startswith(("train_", "test_")) and name.endswith(".csv"):
+            for row in pd.read_csv(os.path.join(split_dir, name)).itertuples(index=False):
+                samples[row.sample_id] = row.patches_path
+    if not samples:
+        raise FileNotFoundError(f"No train_*/test_* split CSVs in {split_dir}")
+    embedding_dir = os.path.join(args.embed_dataroot, dataset_name, model_name)
+    os.makedirs(embedding_dir, exist_ok=True)
+    logger.info(f"Embedding {len(samples)} samples of {dataset_name} with {model_name} -> {embedding_dir}")
+    _embed_samples(sorted(samples.items()), args, model_name, embedding_dir, device, bench_data_root,
+                   custom_encoder)
+
+
 def predict_single_split(
     train_split,
     test_split,
@@ -557,25 +603,10 @@ def predict_single_split(
     # Embed patches if requested
     logger.info(f"Embedding tiles for {dataset_name} using {model_name} encoder")
 
-    # A custom encoder can't be identified by name, so cached embeddings may be stale.
-    overwrite = args.overwrite or model_name == "custom_encoder"
-    encoder = None
-    for split in (train_df, test_df):
-        for row in split.itertuples(index=False):
-            tile_h5_path = os.path.join(bench_data_root, row.patches_path)
-            assert os.path.isfile(tile_h5_path), f"Missing tile H5: {tile_h5_path}"
-            embed_path = os.path.join(embedding_dir, f"{row.sample_id}.h5")
-            if not extract_tiles:
-                continue
-            if not overwrite and embeddings_are_current(embed_path, tile_h5_path):
-                logger.info(f"Skipping {row.sample_id} as it already exists")
-                continue
-            if encoder is None:
-                encoder = (custom_encoder if model_name == "custom_encoder" else
-                           inf_encoder_factory(model_name)(get_bench_weights(args.weights_root, model_name)))
-                encoder.eval()
-                encoder.to(device)
-            _extract_sample_embeddings(tile_h5_path, embed_path, encoder, args, device)
+    rows = [(row.sample_id, row.patches_path)
+            for split in (train_df, test_df) for row in split.itertuples(index=False)]
+    _embed_samples(rows, args, model_name, embedding_dir, device, bench_data_root, custom_encoder,
+                   extract=extract_tiles)
 
     # Save config
     os.makedirs(save_dir, exist_ok=True)
@@ -788,6 +819,16 @@ def benchmark(encoder: torch.nn.Module, enc_transf: Callable, precision: torch.d
     datasets = args.datasets
     if len(datasets) >= 1 and datasets[0] == '*':
         datasets = os.listdir(get_path(args.bench_data_root))
+
+    if args.embed_only:
+        if encoder is not None:
+            raise ValueError("embed_only caches embeddings by encoder name; not supported with a custom encoder")
+        for dataset in datasets:
+            for model_name in args.encoders:
+                embed_dataset(args, model_name, dataset, device,
+                              os.path.join(get_path(args.bench_data_root), dataset))
+        logger.info("embed_only: embeddings extracted, no fitting done")
+        return [], {}
     
     #### Setup Save Directory ####
     save_dir = get_path(args.results_dir)

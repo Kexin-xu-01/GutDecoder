@@ -95,7 +95,9 @@ def load_predictions(split_dir) -> pd.DataFrame:
         "sample_id": np.repeat(np.asarray(dump["test_sample_ids"], dtype=object), [len(c) for c in codes]),
         "barcode": [b for c in codes for b in c],
         "label": classes[dump["targets_all"].argmax(axis=1)],
-        "pred": classes[dump["preds_all"].argmax(axis=1)]})
+        # Models with their own thresholds save the labels they called; otherwise the likeliest class.
+        "pred": np.asarray(dump["pred_labels"], dtype=object) if "pred_labels" in dump
+        else classes[dump["preds_all"].argmax(axis=1)]})
     for j, c in enumerate(classes):
         table[f"prob_{c}"] = dump["preds_all"][:, j]
     return table
