@@ -11,7 +11,7 @@ def train_cell_centered(dataset_dir, results_dir, *, encoder="resnet50", weights
                         embed_dir=None, method="ridge", alpha=None, seed=1,
                         batch_size=256, num_workers=0, overwrite=False,
                         normalize=False, library_size_normalize=False, dimreduce=None,
-                        latent_dim=256, device=None, custom_encoder=None):
+                        latent_dim=256, device=None, custom_encoder=None, save_hurdle_parts=False):
     """Embed cells and evaluate all saved folds with the existing model bundles.
 
     Targets are unchanged by default because the challenge expression table
@@ -21,6 +21,7 @@ def train_cell_centered(dataset_dir, results_dir, *, encoder="resnet50", weights
     Pass an existing InferenceEncoder as ``custom_encoder`` for offline/custom
     features. Results use the standard split*/model.pkl and results_kfold.json
     layout and can be consumed by gutdecoder.inference.inference.infer.
+    ``save_hurdle_parts`` also saves P(detected) and level for the hurdle methods.
     """
     dataset_dir = Path(dataset_dir).resolve()
     results_dir = Path(results_dir).resolve()
@@ -42,6 +43,7 @@ def train_cell_centered(dataset_dir, results_dir, *, encoder="resnet50", weights
     args.batch_size, args.num_workers, args.overwrite = batch_size, num_workers, overwrite
     args.normalize, args.library_size_normalize = normalize, library_size_normalize
     args.dimreduce, args.latent_dim = dimreduce, latent_dim
+    args.save_hurdle_parts = save_hurdle_parts
     args.gene_list = "var_genes.json"
     args.bench_data_root, args.results_dir = str(dataset_dir.parent), str(results_dir)
     args.weights_root = str(weights_root)
@@ -75,6 +77,8 @@ def main(argv=None):
     train.add_argument("--embed-dir")
     train.add_argument("--method", default="ridge")
     train.add_argument("--alpha", type=float)
+    train.add_argument("--save-hurdle-parts", action="store_true",
+                       help="With a hurdle method, also save P(detected), level and their metrics per split")
     train.add_argument("--batch-size", type=int, default=256)
     train.add_argument("--num-workers", type=int, default=0)
     train.add_argument("--device")

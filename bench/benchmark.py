@@ -60,6 +60,7 @@ def _parse_args(argv=None):
     parser.add_argument('--log_normalize', '--normalize', dest='normalize', type=coerce_bool,
                         metavar='{true,false}')
     parser.add_argument('--library_size_normalize', type=coerce_bool, metavar='{true,false}')
+    parser.add_argument('--save_hurdle_parts', type=coerce_bool, metavar='{true,false}')
     parser.add_argument('--dimreduce', type=str)
     parser.add_argument('--latent_dim', type=int)
     parser.add_argument('--encoders', nargs='+')
@@ -107,6 +108,9 @@ class BenchmarkConfig:
     benchmark_encoders: bool = False
     normalize: bool = True
     library_size_normalize: bool = True
+    save_hurdle_parts: bool = False
+    # For hurdle methods, also save P(detected), level and their per-gene metrics for each split
+
     dimreduce: Optional[str] = "PCA"
     latent_dim: int = 256
     encoders: list = field(default_factory=lambda: ['resnet50'])
@@ -476,6 +480,17 @@ def _fit_split(X_train, X_test, y_train, y_test, args, genes):
     return probe_results, linprobe_dump, model_bundle, X_train, X_test
 
 
+def _save_hurdle_parts(reg, X_test, y_test, genes, save_dir):
+    """Write the two factors of a hurdle prediction; rows are in the order of inference_dump.pkl."""
+    from gutdecoder.bench.hurdle import hurdle_metrics
+
+    p_detect, level = reg.predict_parts(X_test)
+    np.savez_compressed(os.path.join(save_dir, "hurdle_parts.npz"), p_detect=p_detect.astype(np.float32),
+                        level=level.astype(np.float32), genes=np.asarray(genes, dtype=str))
+    with open(os.path.join(save_dir, "hurdle_metrics.json"), "w") as f:
+        json.dump(hurdle_metrics(p_detect, level, y_test, genes), f, indent=4)
+
+
 def predict_single_split(
     train_split,
     test_split,
@@ -636,6 +651,14 @@ def predict_single_split(
         json.dump(probe_summary, f, sort_keys=True, indent=4)
 
     save_inference_dump(os.path.join(save_dir, "inference_dump.pkl"), linprobe_dump, targets_dir)
+    # Parts left by an earlier run in this folder would not match the new model.
+    for name in ("hurdle_parts.npz", "hurdle_metrics.json"):
+        Path(save_dir, name).unlink(missing_ok=True)
+    if getattr(args, "save_hurdle_parts", False):
+        if hasattr(model_bundle["regression_model"], "predict_parts"):
+            _save_hurdle_parts(model_bundle["regression_model"], X_test, y_test, genes, save_dir)
+        else:
+            logger.warning(f"save_hurdle_parts has no effect with method {args.method!r}")
     from gutdecoder.utils.provenance import write_manifest
     write_manifest(Path(save_dir) / "benchmark_manifest.json", config_dict,
                    [train_split, test_split, Path(bench_data_root) / gene_list])
@@ -681,7 +704,7 @@ def set_seed(seed):
     random.seed(seed)
 
 
-_BOOL_SETTINGS = ("normalize", "library_size_normalize")
+_BOOL_SETTINGS = ("normalize", "library_size_normalize", "save_hurdle_parts")
 
 
 def _canonical_config(config, path):

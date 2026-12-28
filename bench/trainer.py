@@ -33,6 +33,32 @@ class MLP(nn.Module):
     def forward(self, x):
         return self.net(x)
 
+    def predict(self, X):
+        # Reached only by mlp_torch models saved before TorchMLPRegressor existed.
+        raise RuntimeError(
+            "This mlp_torch model was saved without its target scaling, so it cannot predict expression. "
+            "Retrain it with the current code.")
+
+
+def forward_in_batches(net, X, batch_size=8192):
+    """Evaluate a CPU network on an array a few thousand rows at a time."""
+    X = np.asarray(X, dtype=np.float32)
+    net.eval()
+    with torch.no_grad():
+        return torch.cat([net(torch.tensor(X[i:i + batch_size])) for i in range(0, len(X), batch_size)])
+
+
+class TorchMLPRegressor:
+    """Trained MLP with its target scaling; ``predict`` returns values on the original target scale."""
+
+    def __init__(self, net, y_scaler):
+        # Kept on the CPU so that model.pkl can be loaded without a GPU.
+        self.net = net.cpu().eval()
+        self.y_scaler = y_scaler
+
+    def predict(self, X):
+        return self.y_scaler.inverse_transform(forward_in_batches(self.net, X).numpy())
+
 
 def can_use_cuml():
     """True when the GPU random forest can run; otherwise the sklearn CPU version is used."""
@@ -139,32 +165,29 @@ def _train_mlp_torch(X_train, X_test, y_train):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     X_tr = np.asarray(X_train, dtype=np.float32)
-    X_te = np.asarray(X_test,  dtype=np.float32)
     y_scaler = StandardScaler()
     y_tr = y_scaler.fit_transform(y_train.reshape(y_train.shape[0], -1)).astype(np.float32)
 
-    reg = MLP(in_dim=X_tr.shape[1], out_dim=y_tr.shape[1]).to(device)
-    optimizer = torch.optim.AdamW(reg.parameters(), lr=1e-3)
+    net = MLP(in_dim=X_tr.shape[1], out_dim=y_tr.shape[1]).to(device)
+    optimizer = torch.optim.AdamW(net.parameters(), lr=1e-3)
     criterion = nn.MSELoss()
     loader = DataLoader(
         TensorDataset(torch.tensor(X_tr), torch.tensor(y_tr)),
         batch_size=128, shuffle=True, drop_last=True,
     )
-    reg.train()
+    net.train()
     for epoch in range(40):
         total_loss = 0.0
         for xb, yb in loader:
             optimizer.zero_grad()
-            loss = criterion(reg(xb.to(device)), yb.to(device))
+            loss = criterion(net(xb.to(device)), yb.to(device))
             loss.backward()
             optimizer.step()
             total_loss += loss.item()
         logger.debug(f"Epoch {epoch+1}, Loss {total_loss:.4f}")
 
-    reg.eval()
-    with torch.no_grad():
-        preds = reg(torch.tensor(X_te).to(device)).cpu().numpy()
-    return y_scaler.inverse_transform(preds), reg
+    reg = TorchMLPRegressor(net, y_scaler)
+    return reg.predict(X_test), reg
 
 
 def _train_mlp_sklearn(X_train, X_test, y_train, random_state=0):
@@ -183,6 +206,21 @@ def _train_mlp_sklearn(X_train, X_test, y_train, random_state=0):
     return preds, reg
 
 
+def _train_hurdle_ridge(X_train, X_test, y_train, alpha, random_state, max_iter, genes=None):
+    from gutdecoder.bench.hurdle import HurdleRidge
+
+    reg = HurdleRidge(alpha=alpha, random_state=random_state, max_iter=max_iter)
+    reg.fit(X_train, y_train, genes=genes)
+    return reg.predict(X_test), reg
+
+
+def _train_hurdle_mlp(X_train, X_test, y_train, random_state):
+    from gutdecoder.bench.hurdle import HurdleMLP
+
+    reg = HurdleMLP(random_state=random_state).fit(X_train, y_train)
+    return reg.predict(X_test), reg
+
+
 _METHODS = {
     'ridge':        _train_ridge,
     'random-forest': _train_rf,
@@ -190,6 +228,8 @@ _METHODS = {
     'xgboost':      _train_xgboost,
     'mlp_torch':    _train_mlp_torch,
     'mlp_sklearn':  _train_mlp_sklearn,
+    'hurdle_ridge': _train_hurdle_ridge,
+    'hurdle_mlp':   _train_hurdle_mlp,
 }
 
 
@@ -262,8 +302,10 @@ def train_test_reg(X_train, X_test, y_train, y_test,
         preds_all, reg = fn(X_train, X_test, y_train, random_state)
     elif method == 'xgboost':
         preds_all, reg = fn(X_train, X_test, y_train, random_state)
-    elif method == 'mlp_sklearn':
+    elif method in ('mlp_sklearn', 'hurdle_mlp'):
         preds_all, reg = fn(X_train, X_test, y_train, random_state)
+    elif method == 'hurdle_ridge':
+        preds_all, reg = fn(X_train, X_test, y_train, alpha, random_state, max_iter, genes)
     else:  # mlp_torch
         preds_all, reg = fn(X_train, X_test, y_train)
 

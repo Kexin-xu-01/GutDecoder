@@ -12,7 +12,7 @@ The code builds on [HEST](https://github.com/mahmoodlab/HEST) and [TRIDENT](http
 | 2. Stain normalisation | `stain_norm/` | Reinhard, Macenko and Vahadane normalisation of whole slides (OME-TIFF, TIFF, CZI, NDPI, SVS), in memory or tile by tile with identical results |
 | 3. Tissue segmentation and patching | `wrappers/` | Segments tissue and extracts 224 px patches at a fixed resolution with HEST |
 | 4. Benchmark datasets | `utils/prepare_eval_data.py` | Assembles per-dataset folders of patches and expression, selects genes, and writes patient-level or condition-held-out cross-validation splits |
-| 5. Embedding and regression | `bench/` | Embeds patches with a foundation model and trains ridge, random forest, XGBoost or MLP regressors per split |
+| 5. Embedding and regression | `bench/` | Embeds patches with a foundation model and trains ridge, random forest, XGBoost, MLP or hurdle regressors per split |
 | 6. Inference | `inference/` | Applies trained models to new slides and attaches predictions and H&E images to AnnData objects |
 | 7. Figures | `vis/` | Summary tables and plots across runs, per-gene and per-sample correlations, spatial prediction maps and slide-embedding UMAPs |
 
@@ -59,6 +59,27 @@ method: ridge
 log_normalize: true
 library_size_normalize: true
 ```
+
+#### Hurdle models for genes with many zeros
+
+`method: hurdle_ridge` and `method: hurdle_mlp` split each gene into two parts: the probability that it
+is detected (value > 0), and its level when detected. The prediction is `P(detected) * level`, on the
+same scale as the other methods, so results, plots and `infer`/`evaluate` work as usual.
+
+| Method | Detection | Level | Compare with |
+|---|---|---|---|
+| `hurdle_ridge` | logistic regression per gene | ridge on detected rows (`alpha` applies here) | `ridge` |
+| `hurdle_mlp` | shared network, one output per gene | same network, second output per gene | `mlp_torch` |
+
+Targets must be non-negative with real zeros, so do not z-score them. In `hurdle_ridge`, genes detected in
+no more training rows than there are features use their mean level; the log lists them.
+
+For tuning and analysis, set `save_hurdle_parts: true` (`--save-hurdle-parts` in
+`bench.cell_centered train`). Each `split<i>/` then also gets:
+
+- `hurdle_parts.npz`: `p_detect`, `level` and `genes`; rows are in the order of `inference_dump.pkl`
+- `hurdle_metrics.json`: per-gene detection rate, AUROC and average precision of detection, and Pearson of
+  the level on detected rows
 
 ### Predict expression on new slides
 

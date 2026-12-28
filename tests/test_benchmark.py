@@ -151,3 +151,64 @@ def test_encoders_of_a_dataset_share_true_values(tmp_path, monkeypatch):
         assert dump["test_sample_ids"] == ["s1"]
         predictions.append(dump["preds_all"])
     assert not np.array_equal(*predictions)
+
+
+def _run_split(tmp_path, monkeypatch, method, save_parts):
+    from gutdecoder.bench import benchmark as module
+
+    for name in ("train.csv", "test.csv"):
+        (tmp_path / name).write_text("sample_id,patches_path,expr_path\n")
+    (tmp_path / "genes.json").write_text('{"genes": ["a", "b"]}')
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(80, 4))
+    y = np.where(X[:, :2] + rng.normal(size=(80, 2)) > 0, 3 + X[:, 2:], 0).clip(0)
+    assets = {"train": {"embeddings": X[:60], "adata": y[:60]}, "test": {"embeddings": X[60:], "adata": y[60:]}}
+    monkeypatch.setattr(module, "_load_split_assets",
+                        lambda *a, **k: (assets, ["s1"], [[str(i) for i in range(20)]]))
+    args = Namespace(**asdict(BenchmarkConfig()))
+    args.embed_dataroot, args.gene_list = str(tmp_path / "embeddings"), "genes.json"
+    args.dimreduce, args.method, args.save_hurdle_parts = None, method, save_parts
+    out = tmp_path / method
+    module.predict_single_split(
+        str(tmp_path / "train.csv"), str(tmp_path / "test.csv"), args, str(out), "ds", "enc", device="cpu",
+        bench_data_root=str(tmp_path), custom_encoder=None, extract_tiles=False)
+    return out
+
+
+@pytest.mark.parametrize("method", ["hurdle_ridge", "hurdle_mlp"])
+def test_hurdle_outputs_match_other_methods_unless_parts_requested(tmp_path, monkeypatch, method):
+    import json
+
+    from gutdecoder.utils.inference_dump import load_inference_dump
+
+    ridge = _run_split(tmp_path, monkeypatch, "ridge", False)
+    files = {p.name for p in ridge.iterdir()}
+    hurdle = _run_split(tmp_path, monkeypatch, method, True)
+    assert {p.name for p in hurdle.iterdir()} == files | {"hurdle_parts.npz", "hurdle_metrics.json"}
+
+    dump = load_inference_dump(hurdle / "inference_dump.pkl")
+    with np.load(hurdle / "hurdle_parts.npz") as parts:
+        np.testing.assert_allclose(parts["p_detect"] * parts["level"], dump["preds_all"], rtol=1e-4, atol=1e-5)
+        assert parts["genes"].tolist() == ["a", "b"]
+    assert [d["name"] for d in json.loads((hurdle / "hurdle_metrics.json").read_text())] == ["a", "b"]
+
+    # The same folder without the setting: no extra files, not even old ones.
+    hurdle = _run_split(tmp_path, monkeypatch, method, False)
+    assert {p.name for p in hurdle.iterdir()} == files
+    assert dump.keys() == load_inference_dump(ridge / "inference_dump.pkl").keys()
+    for name in ("results.json", "summary.json"):
+        assert json.loads((hurdle / name).read_text()).keys() == json.loads((ridge / name).read_text()).keys()
+
+
+def test_save_hurdle_parts_warns_for_other_methods(tmp_path, monkeypatch, warnings_log):
+    out = _run_split(tmp_path, monkeypatch, "ridge", True)
+    assert not (out / "hurdle_parts.npz").exists()
+    assert any("save_hurdle_parts has no effect" in m for m in warnings_log)
+
+
+def test_save_hurdle_parts_setting(tmp_path):
+    assert BenchmarkConfig().save_hurdle_parts is False
+    assert _parse_args(["--save_hurdle_parts", "true"]).save_hurdle_parts is True
+    config = tmp_path / "config.yaml"
+    config.write_text("save_hurdle_parts: 'true'\n")
+    assert _resolve_args(Namespace(config=str(config)), {}).save_hurdle_parts is True
