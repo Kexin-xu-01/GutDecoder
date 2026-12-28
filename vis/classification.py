@@ -8,7 +8,8 @@ the place of a gene and its F1 the place of the Pearson correlation:
     class_barplot.png               F1 per class (as gene_barplot)
     per_sample.png                  F1 per test sample (as per_sample), also per_sample_by_<metadata>.png
     f1_vs_<metadata>.png            sample F1 against sample metadata (as pearson_vs_<metadata>)
-    pred/<sample>.pdf               true and predicted classes on the H&E (as pred/)
+    pred/<sample>.pdf               on the H&E (as pred/): page 1 all classes, then one page per class of
+                                    interest with ground truth, prediction and outcome
 
 and plots specific to classification:
 
@@ -25,6 +26,7 @@ without a background class, all of them. Plots of one model show the best encode
 """
 from __future__ import annotations
 
+import io
 import json
 from itertools import combinations
 from pathlib import Path
@@ -38,6 +40,7 @@ from matplotlib.collections import PatchCollection
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
+from PIL import Image
 
 from gutdecoder.config import DATA_ROOT, HEST_METADATA_CSV, XENIUM_DATA_ROOT
 
@@ -434,12 +437,12 @@ def _load_background(sample, path, size, xy):
     return image[::step, ::step]
 
 
-def _draw(ax, d, side, colors, dot):
+def _draw(ax, d, side, colors, dot, alpha=None):
     if d.empty:
         return
     if side:
         ax.add_collection(PatchCollection([Rectangle(p, side, side) for p in d[["x", "y"]].to_numpy() - side / 2],
-                                          facecolors=colors, edgecolors="none", rasterized=True))
+                                          facecolors=colors, edgecolors="none", alpha=alpha, rasterized=True))
     else:
         ax.scatter(d["x"], d["y"], s=dot, c=colors, lw=0, rasterized=True)
 
@@ -448,29 +451,40 @@ def _map_views(classes, focus):
     """Titles of the three maps and their legend entries."""
     color = _class_colors(focus)
     if len(focus) == len(classes):
-        titles = ["True class", "Predicted class", "Wrong predictions"]
+        titles = ["Ground truth", "Predicted class", "Wrong predictions"]
         legend = [(color[c], c) for c in focus] + [(WRONG, "wrong"), (LIGHT, "correct")]
     elif len(focus) == 1:
-        titles = [f"True: {focus[0]}", f"P({focus[0]})", "Outcome"]
+        titles = [f"Ground truth: {focus[0]}", f"P({focus[0]})", "Outcome"]
         legend = [(INK, f"true {focus[0]}")] + list(OUTCOME.values())
     else:
-        titles = ["True class", "Prediction for the true\npatches of these classes", "All patches predicted\nas these classes"]
+        titles = ["Ground truth", "Prediction for the true\npatches of these classes", "All patches predicted\nas these classes"]
         legend = [(color[c], c) for c in focus] + [(LIGHT, "missed (predicted background)")]
     return titles, legend
 
 
-def _draw_sample(axes, item, classes, focus, dot):
+def _draw_tissue(axes, item, alpha):
     d, side, size, image = item
     pad = side or 0.01 * (d["x"].max() - d["x"].min())
     for ax in axes:
         if image is not None:
-            ax.imshow(image, extent=(0, size[0], size[1], 0), alpha=0.45)
+            ax.imshow(image, extent=(0, size[0], size[1], 0), alpha=alpha)
         ax.set_xlim(d["x"].min() - pad, d["x"].max() + pad)
         ax.set_ylim(d["y"].max() + pad, d["y"].min() - pad)
         ax.set_aspect("equal")
         ax.set_xticks([])
         ax.set_yticks([])
         ax.spines[:].set_color(GRID)
+
+
+def _draw_outcome(ax, d, side, name, dot, alpha=None):
+    t, p = d["label"] == name, d["pred"] == name
+    for mask, key in ((~t & p, "false_alarm"), (t & ~p, "missed"), (t & p, "found")):  # found on top
+        _draw(ax, d[mask], side, OUTCOME[key][0], dot, alpha)
+
+
+def _draw_sample(axes, item, classes, focus, dot):
+    d, side = item[:2]
+    _draw_tissue(axes, item, 0.45)
     color = _class_colors(focus)
     if len(focus) == len(classes):
         for ax, col in zip(axes, ("label", "pred")):
@@ -480,12 +494,10 @@ def _draw_sample(axes, item, classes, focus, dot):
         _draw(axes[2], d[~wrong], side, LIGHT, dot)
         _draw(axes[2], d[wrong], side, WRONG, dot)
     elif len(focus) == 1:
-        t, p = d["label"] == focus[0], d["pred"] == focus[0]
-        _draw(axes[0], d[t], side, INK, dot)
+        _draw(axes[0], d[d["label"] == focus[0]], side, INK, dot)
         by_prob = d.sort_values(f"prob_{focus[0]}")
         _draw(axes[1], by_prob, side, PROB(by_prob[f"prob_{focus[0]}"].to_numpy()), dot)
-        for mask, key in ((t & p, "found"), (t & ~p, "missed"), (~t & p, "false_alarm")):
-            _draw(axes[2], d[mask], side, OUTCOME[key][0], dot)
+        _draw_outcome(axes[2], d, side, focus[0], dot)
     else:
         true, called = d[d["label"].isin(focus)], d[d["pred"].isin(focus)]
         _draw(axes[0], true, side, true["label"].map(color).tolist(), dot)
@@ -501,6 +513,34 @@ def _add_legend(fig, legend, ncol):
 
 def _prob_bar(fig, ax, name):
     fig.colorbar(plt.cm.ScalarMappable(plt.Normalize(0, 1), PROB), ax=ax, shrink=0.6, pad=0.01, label=f"P({name})")
+
+
+def _class_page(item, name, title):
+    """Ground truth, prediction and outcome of one class in one sample."""
+    d, side = item[:2]
+    t, p = d["label"] == name, d["pred"] == name
+    alpha, dot = 0.8 if side else None, 2
+    fig, axes = plt.subplots(1, 3, figsize=(16, 8), layout="constrained")
+    _draw_tissue(axes, item, 0.6)
+    _draw(axes[0], d[t], side, SERIES[0], dot, alpha)
+    _draw(axes[1], d[p], side, SERIES[0], dot, alpha)
+    _draw_outcome(axes[2], d, side, name, dot, alpha)
+    for ax, text in zip(axes, (f"Ground truth: {t.sum():,} patches", f"Prediction: {p.sum():,} patches",
+                               f"Outcome: {(t & p).sum():,} found,\n{(t & ~p).sum():,} missed, {(~t & p).sum():,} false alarms")):
+        ax.set_title(text, fontsize=11, loc="left")
+    _add_legend(fig, list(OUTCOME.values()), 3)
+    n, called = t.sum(), p.sum()
+    score = f"F1 {2 * (t & p).sum() / (n + called):.2f}" if n else "none present"
+    fig.suptitle(f"{name} | {title} | {score}", fontsize=12)
+    return fig
+
+
+def _as_image(fig):
+    """Rendered page: as JPEG in the PDF the H&E stays small, whatever the number of classes."""
+    buffer = io.BytesIO()
+    fig.savefig(buffer, format="png", dpi=200, pil_kwargs={"compress_level": 1})
+    plt.close(fig)
+    return Image.open(buffer).convert("RGB")
 
 
 def _plot_maps(preds, scores, classes, focus, patch_dir, meta, template, title, outdir):
@@ -532,8 +572,8 @@ def _plot_maps(preds, scores, classes, focus, patch_dir, meta, template, title, 
             _prob_bar(fig, axes[1], focus[0])
         _add_legend(fig, legend, ncol)
         fig.suptitle(f"{s} | {title} | {score}", fontsize=12)
-        fig.savefig(outdir / "pred" / f"{_safe_filename(s)}.pdf", dpi=200)
-        plt.close(fig)
+        pages = [_as_image(fig)] + [_as_image(_class_page(item, c, f"{s} | {title}")) for c in focus]
+        pages[0].save(outdir / "pred" / f"{_safe_filename(s)}.pdf", save_all=True, append_images=pages[1:], resolution=200, quality=88)
     for ax, t in zip(grid[:, 0], titles):
         ax.set_ylabel(t, fontsize=10)
     if binary:

@@ -97,3 +97,40 @@ def test_patient_kfold_loocv_makes_one_fold_per_patient(tmp_path):
     _write_patient_kfold_splits(meta, "loocv", seed=0, splits_dir=tmp_path)
 
     assert sorted(p.name for p in tmp_path.glob("test_*.csv")) == ["test_0.csv", "test_1.csv", "test_2.csv"]
+
+
+def _write_count_adatas(tmp_path, n_samples=3, n_cells=400, n_genes=60, seed=0):
+    import anndata as ad
+    import numpy as np
+    import scipy.sparse as sp
+
+    rng = np.random.default_rng(seed)
+    genes = [f"G{i:03d}" for i in range(n_genes)] + ["BLANK_1", "NegControlProbe_1"]
+    rates = rng.gamma(0.5, 2.0, size=len(genes))
+    paths = []
+    for i in range(n_samples):
+        counts = rng.poisson(rates * rng.uniform(0.5, 1.5), size=(n_cells + 50 * i, len(genes)))
+        X = sp.csr_matrix(counts.astype(np.float32)) if i % 2 == 0 else counts.astype(np.float32)
+        path = tmp_path / f"s{i}.h5ad"
+        ad.AnnData(X=X, var={"gene": genes}).write_h5ad(path)
+        paths.append(path)
+    return paths
+
+
+@pytest.mark.parametrize("criteria", ["var", "mean"])
+def test_streamed_gene_selection_matches_hest(tmp_path, criteria):
+    import json
+    from gutdecoder.utils.prepare_eval_data import write_var_k_genes_from_paths
+
+    paths = _write_count_adatas(tmp_path)
+    results = {}
+    for name, threshold in [("hest", 10**9), ("streamed", 0)]:
+        out = tmp_path / name
+        out.mkdir()
+        var_k, all_common, filtered, k, var_path = write_var_k_genes_from_paths(
+            paths, 10, criteria, 0.1, out / "var_auto_genes.json", stream_above_n_obs=threshold,
+            all_genes_out_path=out / "all_genes.json",
+            filtered_common_out_path=out / "common.json")
+        results[name] = (list(var_k), all_common, filtered, k, json.load(open(var_path))["genes"])
+    assert results["streamed"] == results["hest"]
+    assert len(results["streamed"][0]) == 10

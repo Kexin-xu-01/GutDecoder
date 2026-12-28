@@ -1,3 +1,5 @@
+import re
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -56,6 +58,8 @@ def test_all_plots_for_each_kind_of_label(tmp_path, classes, label_col, other, f
     assert set(arts) == expected | ({"class_separation"} if len(focus) > 1 else set())
     assert all(p.stat().st_size > 0 for p in arts.values())
     assert {p.name for p in (run / "plots" / "pred").iterdir()} == {"s0.pdf", "s1.pdf"}
+    pages = re.findall(rb"/Type /Page\b", (run / "plots" / "pred" / "s0.pdf").read_bytes())
+    assert len(pages) == 1 + len(focus)  # all classes, then one page per class of interest
     scores = pd.read_csv(run / "plots" / "per_sample_scores.csv")
     assert set(scores.loc[scores["of_interest"], "class"]) == focus
 

@@ -12,6 +12,7 @@ from typing import List, Dict, Tuple, Optional, Union
 import numpy as np
 import pandas as pd
 import scanpy as sc
+import scipy.sparse as sp
 
 # HEST
 from hest import iter_hest
@@ -288,6 +289,107 @@ def _resolve_patient_ids(
     return patient_ids, unresolved
 
 
+# Above this many patches (spots/cells) summed over all samples, genes are selected one sample
+# at a time from per-gene running sums. HEST's get_k_genes loads every adata and stacks them
+# densely (n_patches x n_genes: ~40 GB for 2M cells x 5k genes), which only fits grid datasets.
+STREAM_GENES_ABOVE_N_OBS = 200_000
+
+
+def _n_obs(path) -> int:
+    """Number of observations of an .h5ad without loading X."""
+    ad = sc.read_h5ad(str(path), backed="r")
+    try:
+        return int(ad.n_obs)
+    finally:
+        ad.file.close()
+
+
+def _sample_gene_stats(path):
+    """(var_names, n_obs, n_cells_detected, sum, sum_sq) per gene of one sample's X, in float64."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=FutureWarning)
+        ad = sc.read_h5ad(str(path))
+    X = ad.X
+    if sp.issparse(X):
+        X = sp.csr_matrix(X, dtype=np.float64)
+        detected = np.asarray((X > 0).sum(axis=0)).ravel()
+        total = np.asarray(X.sum(axis=0)).ravel()
+        total_sq = np.asarray(X.multiply(X).sum(axis=0)).ravel()
+    else:
+        detected = np.zeros(ad.n_vars)
+        total = np.zeros(ad.n_vars)
+        total_sq = np.zeros(ad.n_vars)
+        for start in range(0, ad.n_obs, 50_000):
+            block = np.asarray(X[start:start + 50_000], dtype=np.float64)
+            detected += (block > 0).sum(axis=0)
+            total += block.sum(axis=0)
+            total_sq += (block * block).sum(axis=0)
+    return np.asarray(ad.var_names), int(ad.n_obs), detected, total, total_sq
+
+
+def _seurat_top_genes(genes, mean, var, k, n_bins=20):
+    """Top-k genes as sc.pp.highly_variable_genes(flavor="seurat", n_top_genes=k) gives them on
+    log1p(counts), computed from the per-gene mean and variance (ddof=1) of the raw counts:
+    log dispersion (var/mean) z-scored within n_bins bins of log1p(mean). Genes keep their input order."""
+    mean = np.asarray(mean, dtype=np.float64).copy()
+    var = np.asarray(var, dtype=np.float64)
+    mean[mean == 0] = 1e-12
+    dispersion = var / mean
+    dispersion[dispersion == 0] = np.nan
+    df = pd.DataFrame({"means": np.log1p(mean), "dispersions": np.log(dispersion)}, index=list(genes))
+    df["mean_bin"] = pd.cut(df["means"], bins=n_bins)
+    stats = df.groupby("mean_bin", observed=True)["dispersions"].agg(avg="mean", dev="std")
+    single = stats["dev"].isnull()  # a bin with one gene: scanpy scales it by its own mean
+    stats.loc[single, "dev"] = stats.loc[single, "avg"]
+    stats.loc[single, "avg"] = 0
+    avg = stats["avg"].reindex(df["mean_bin"]).to_numpy(dtype=np.float64)
+    dev = stats["dev"].reindex(df["mean_bin"]).to_numpy(dtype=np.float64)
+    norm = (df["dispersions"].to_numpy() - avg) / dev
+    valid = np.sort(norm[~np.isnan(norm)])[::-1]
+    if len(valid) == 0:
+        return []
+    cutoff = valid[min(k, len(valid)) - 1]
+    return list(df.index[np.nan_to_num(norm) >= cutoff][:k])
+
+
+def _streamed_gene_selection(adata_paths, min_cells_pct, keep_gene):
+    """Gene sets and a top-k selector from one sample in memory at a time.
+
+    Returns (all_common_genes, filtered_common_genes, top_k) where top_k(k, criteria) matches
+    HEST's get_k_genes: "mean" = largest mean raw count, "var" = Seurat highly variable genes
+    on log1p counts, both over all patches of all samples stacked, on filtered_common_genes."""
+    per_sample = []
+    for p in adata_paths:
+        names, n, detected, total, total_sq = _sample_gene_stats(p)
+        min_cells = int(np.ceil(min_cells_pct * n)) if min_cells_pct else 0
+        logger.info(f"{Path(p).name}: {n} patches, min_cells {min_cells}")
+        per_sample.append((names, n, detected >= min_cells, total, total_sq))
+
+    common = set.intersection(*(set(names) for names, *_ in per_sample)) if per_sample else set()
+    all_common_genes = sorted(g for g in common if keep_gene(g))
+    filtered = set.intersection(*(set(names[keep]) for names, _, keep, _, _ in per_sample)) if per_sample else set()
+    filtered_common_genes = sorted(g for g in filtered if "BLANK" not in g and "Control" not in g)
+    logger.info(f"Found {len(filtered_common_genes)} common genes (streamed over {len(per_sample)} samples)")
+
+    def top_k(k, criteria):
+        if criteria not in ("mean", "var"):
+            raise ValueError(f"criteria must be 'mean' or 'var'; got {criteria!r}")
+        genes = filtered_common_genes
+        n_total, total, total_sq = 0, np.zeros(len(genes)), np.zeros(len(genes))
+        for names, n, _, s, ss in per_sample:
+            index = pd.Index(names).get_indexer(genes)
+            n_total += n
+            total += s[index]
+            total_sq += ss[index]
+        mean = total / n_total
+        if criteria == "mean":
+            return list(pd.Series(mean, index=genes).nlargest(k).index)
+        var = (total_sq - n_total * mean ** 2) / max(n_total - 1, 1)
+        return _seurat_top_genes(genes, mean, np.clip(var, 0, None), k)
+
+    return all_common_genes, filtered_common_genes, top_k
+
+
 def write_var_k_genes_from_paths(
     adata_paths,
     k,  # can be int or "auto"
@@ -297,10 +399,14 @@ def write_var_k_genes_from_paths(
     all_genes_out_path=None,
     exclude_keywords=None,
     filtered_common_out_path=None,
+    stream_above_n_obs=STREAM_GENES_ABOVE_N_OBS,
 ):
     """
-    Load all adatas, call HEST's get_k_genes() for top-k genes,
-    and also save:
+    Load all adatas, call HEST's get_k_genes() for top-k genes, and also save the gene lists below.
+    Above stream_above_n_obs patches in total (cell-level datasets), the same genes are computed
+    one sample at a time from per-gene sums instead (_streamed_gene_selection), so memory stays
+    at about one sample.
+    Saves:
       - union of all genes across samples
       - all common genes (keyword-filtered, no expression threshold)
       - filtered common genes using min_cells_pct across each sample
@@ -311,43 +417,51 @@ def write_var_k_genes_from_paths(
     if exclude_keywords is None:
         exclude_keywords = ["NegControl", "Codeword", "Intergenic_Region", "Control", "BLANK","Intergenic"]
 
-    # Load all adatas
-    adata_list = []
-    for p in adata_paths:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", category=FutureWarning)
-            ad = sc.read_h5ad(str(p))
-        adata_list.append(ad)
-
-    # UNION of all genes
-    gene_union = set()
-    for ad in adata_list:
-        gene_union |= set(ad.var_names)
-    gene_union = sorted(gene_union)
-
-    # ALL common genes (keyword-filtered only)
-    common_genes = set(adata_list[0].var_names) if adata_list else set()
-    for ad in adata_list[1:]:
-        common_genes &= set(ad.var_names)
-
     def _keep_keyword(gene: str) -> bool:
         return not any(kw in gene for kw in exclude_keywords)
 
-    all_common_genes = sorted([g for g in common_genes if _keep_keyword(g)])
+    n_total = sum(_n_obs(p) for p in adata_paths)
+    stream = n_total > stream_above_n_obs
+    if stream:
+        logger.info(f"{n_total} patches over {len(adata_paths)} samples > {stream_above_n_obs}: "
+                    f"selecting genes one sample at a time")
+        all_common_genes, filtered_common_genes, streamed_top_k = _streamed_gene_selection(
+            adata_paths, min_cells_pct, _keep_keyword)
+    else:
+        # Load all adatas
+        adata_list = []
+        for p in adata_paths:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", category=FutureWarning)
+                ad = sc.read_h5ad(str(p))
+            adata_list.append(ad)
 
-    # Filtered common genes (expression threshold per sample)
-    filtered_sets = []
-    for ad in adata_list:
-        ad_tmp = ad[:, :].copy()
-        min_cells = int(np.ceil(min_cells_pct * ad_tmp.n_obs)) if min_cells_pct else 0
-        if min_cells > 0:
-            sc.pp.filter_genes(ad_tmp, min_cells=min_cells)
-        filtered_sets.append(set(ad_tmp.var_names))
+        # UNION of all genes
+        gene_union = set()
+        for ad in adata_list:
+            gene_union |= set(ad.var_names)
+        gene_union = sorted(gene_union)
 
-    filtered_common = set.intersection(*filtered_sets) if filtered_sets else set()
-    filtered_common_genes = sorted(
-        [g for g in filtered_common if ("BLANK" not in g and "Control" not in g)]
-    )
+        # ALL common genes (keyword-filtered only)
+        common_genes = set(adata_list[0].var_names) if adata_list else set()
+        for ad in adata_list[1:]:
+            common_genes &= set(ad.var_names)
+
+        all_common_genes = sorted([g for g in common_genes if _keep_keyword(g)])
+
+        # Filtered common genes (expression threshold per sample)
+        filtered_sets = []
+        for ad in adata_list:
+            ad_tmp = ad[:, :].copy()
+            min_cells = int(np.ceil(min_cells_pct * ad_tmp.n_obs)) if min_cells_pct else 0
+            if min_cells > 0:
+                sc.pp.filter_genes(ad_tmp, min_cells=min_cells)
+            filtered_sets.append(set(ad_tmp.var_names))
+
+        filtered_common = set.intersection(*filtered_sets) if filtered_sets else set()
+        filtered_common_genes = sorted(
+            [g for g in filtered_common if ("BLANK" not in g and "Control" not in g)]
+        )
 
     # Determine actual k when requested as "auto"
     if isinstance(k, str) and k.lower() == "auto":
@@ -386,13 +500,18 @@ def write_var_k_genes_from_paths(
 
         return var_k_genes, all_common_genes, filtered_common_genes, 0, str(var_out_path)
 
-    var_k_genes = get_k_genes(
-        adata_list,
-        k_actual,
-        criteria,
-        save_dir=str(var_out_path),
-        min_cells_pct=min_cells_pct,
-    )
+    if stream:
+        var_k_genes = streamed_top_k(k_actual, criteria)
+        with open(var_out_path, "w") as f:
+            json.dump({"genes": list(var_k_genes)}, f)
+    else:
+        var_k_genes = get_k_genes(
+            adata_list,
+            k_actual,
+            criteria,
+            save_dir=str(var_out_path),
+            min_cells_pct=min_cells_pct,
+        )
 
     if all_genes_out_path is None:
         all_genes_out_path = out_dir / "all_genes.json"
