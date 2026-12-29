@@ -83,7 +83,7 @@ def test_inner_folds_keep_patients_together():
 
 @pytest.mark.parametrize("options", [
     {}, {"two_stage": "multiply"}, {"two_stage": "gate"}, {"two_stage": "gate", "gate_um": 5, "smooth_um": 5},
-    {"datasets": ["a", "b"], "pca": 6}, {"datasets": ["a", "b"], "pca": 5, "pca_per_scale": True}])
+    {"datasets": ["a", "b"], "pca": 6}, {"datasets": ["a", "b"], "pca": 6, "pca_per_scale": True}])
 def test_model_finds_neurons_and_probabilities_sum_to_one(options):
     cells, v = _cells(), Variant(**options)
     model = NicheModel(v, v.datasets or ["a"]).fit(cells, cells.rows_of(["s0", "s1", "s2"]))

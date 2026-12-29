@@ -274,6 +274,70 @@ def summarize_runs(root_dir):
     return df
 
 
+CLASSIFICATION_METRICS = ("macro_f1", "balanced_accuracy", "macro_auroc", "accuracy")
+
+
+def _first_split_config(run_path: Path) -> dict:
+    """Return the first split config.json under a classification run (plots/ excluded), or {}."""
+    for path in sorted(run_path.rglob("config.json")):
+        if "plots" not in path.relative_to(run_path).parts:
+            return _safe_read_json(str(path)) or {}
+    return {}
+
+
+def summarize_classification_runs(root_dir, select_by: str = "macro_f1") -> pd.DataFrame:
+    """One row per classification run in root_dir: config details and the best model's metrics.
+
+    Reads <run>/dataset_results.json (per-model metrics) and the first split config.json (label and
+    classes). The best model is the one with the highest ``<select_by>_mean``. A run that cannot be
+    read is logged and skipped.
+    """
+    rows = []
+    for run_path in sorted(Path(root_dir).glob("run_*")):
+        results_path = run_path / "dataset_results.json"
+        if not results_path.is_file():
+            continue
+        try:
+            data = json.loads(results_path.read_text())
+            dataset_entry = data["results"][0]
+            entries = dataset_entry["results"]
+            best = max(entries, key=lambda e: e.get(f"{select_by}_mean", float("-inf")))
+        except Exception as error:
+            logger.warning(f"Skipping {run_path.name}: cannot read {results_path} ({error})")
+            continue
+
+        cfg = _first_split_config(run_path)
+        classes = list(cfg.get("keep_classes") or [])
+        if classes and cfg.get("other_label"):
+            classes.append(cfg["other_label"])
+        options = cfg.get("options") or {}
+
+        row = {
+            "run": run_path.name,
+            "task": "classification",
+            "dataset": dataset_entry.get("dataset_name"),
+            "label_col": cfg.get("label_col"),
+            "classes": ", ".join(map(str, classes)) if classes else None,
+            "method": cfg.get("method"),
+            "encoders": ", ".join(sorted(str(e.get("encoder_name")) for e in entries)),
+            "dimreduce": cfg.get("dimreduce", options.get("pca")),
+            "latent_dim": cfg.get("latent_dim"),
+            "class_weight": cfg.get("class_weight"),
+            "max_train_per_class": cfg.get("max_train_per_class", options.get("max_train_per_class")),
+            "best_model": best.get("encoder_name"),
+        }
+        for metric in CLASSIFICATION_METRICS:
+            row[f"highest_{metric}_mean"] = best.get(f"{metric}_mean")
+            row[f"highest_{metric}_std"] = best.get(f"{metric}_std")
+        rows.append(row)
+
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df = df.sort_values(by=["dataset", "label_col", f"highest_{select_by}_mean"],
+                            ascending=[True, True, False], na_position="last").reset_index(drop=True)
+    return df
+
+
 def load_run(run: str, runs_root: str = DEFAULT_RUNS_ROOT) -> Tuple[str, pd.DataFrame, dict]:
     """Load dataset_results.json from a run directory."""
     run_dir = Path(runs_root) / run

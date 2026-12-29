@@ -854,11 +854,21 @@ def save_spatial_pred_target_pdfs_for_adata_list(
                         else:
                             r_val = np.nan
 
+                        # pred and target share one colour scale (vmin/vmax args win if given);
+                        # vmax is the 99th percentile of both so a few hot spots don't wash out the map.
+                        # raw keeps its own scale as it is in different units.
+                        both = np.concatenate([pred_vals, target_vals])
+                        both = both[np.isfinite(both)]
+                        shared_vmin = vmin if vmin is not None else (float(both.min()) if both.size else None)
+                        shared_vmax = vmax if vmax is not None else (float(np.percentile(both, 99)) if both.size else None)
+
                         with warnings.catch_warnings():
                             warnings.simplefilter("ignore", category=FutureWarning)
-                            for col, ax_panel in ((pred_col, ax_pred), (target_col, ax_target), (raw_col, ax_raw)):
+                            for col, ax_panel, lo, hi in ((pred_col, ax_pred, shared_vmin, shared_vmax),
+                                                          (target_col, ax_target, shared_vmin, shared_vmax),
+                                                          (raw_col, ax_raw, None, None)):
                                 sc.pl.spatial(ad, img_key=img_key, color=[col], ax=ax_panel,
-                                              show=False, cmap=cmap, size=size)
+                                              show=False, cmap=cmap, size=size, vmin=lo, vmax=hi)
 
                         # annotate pred only
                         ann = f"r={r_val:.3f}  n={n_valid}" if np.isfinite(r_val) else f"r=NaN  n={n_valid}"
