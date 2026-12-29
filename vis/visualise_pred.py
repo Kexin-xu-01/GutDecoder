@@ -854,13 +854,12 @@ def save_spatial_pred_target_pdfs_for_adata_list(
                         else:
                             r_val = np.nan
 
-                        # pred and target share one colour scale (vmin/vmax args win if given);
-                        # vmax is the 99th percentile of both so a few hot spots don't wash out the map.
+                        # pred and target share one colour scale, min to max of both (vmin/vmax args win if given);
                         # raw keeps its own scale as it is in different units.
                         both = np.concatenate([pred_vals, target_vals])
                         both = both[np.isfinite(both)]
                         shared_vmin = vmin if vmin is not None else (float(both.min()) if both.size else None)
-                        shared_vmax = vmax if vmax is not None else (float(np.percentile(both, 99)) if both.size else None)
+                        shared_vmax = vmax if vmax is not None else (float(both.max()) if both.size else None)
 
                         with warnings.catch_warnings():
                             warnings.simplefilter("ignore", category=FutureWarning)
