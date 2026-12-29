@@ -1,0 +1,44 @@
+# Effect of each change on its own (gutdecoder.bench.hierarchical; options are explained there).
+# Every variant is the reference plus ONE change, unless its comment names another row to compare with.
+dataset_dirs:                 # the first gives labels, splits and cell positions
+  - /project/gutdecoder/kxu/hest/eval/data/XeniumPR11_baysor_cell_centered_112_um_50_mpp
+  - /project/gutdecoder/kxu/hest/eval/data/XeniumPR11_baysor_cell_centered_56_um_25_mpp
+  - /project/gutdecoder/kxu/hest/eval/data/XeniumPR11_baysor_cell_centered_28_um_25_mpp
+patch_um: 112                 # patch width of the first dataset
+embed_dir: /project/gutdecoder/kxu/hest/eval/ST_data_emb
+results_dir: /project/gutdecoder/kxu/hest/eval/classification_results
+metadata_csv: /project/gutdecoder/kxu/hest/metadata/hest_directory.csv
+encoder: hoptimus1
+label_col: cell_type
+neuron: Neural niche (neuron-containing)
+glia: Neural niche (glia-only)
+report_cap: 0.001             # 0.1% of cells per neuron-free ROI
+seed: 1
+
+variants:
+  # Reference: one 3-class model on 112 um patches, capped neuron threshold (= 2_capped of the first run)
+  0_reference: {cap: 0.001}
+
+  # One change each, compared with 0_reference
+  1_two_stage: {cap: 0.001, two_stage: true}
+  2_balance_rois: {cap: 0.001, balance_samples: true}
+  3_hard_negatives: {cap: 0.001, hard_negatives: 5000}
+  4_pca: {cap: 0.001, pca: 256}
+  5_smooth: {cap: 0.001, smooth_um: 25}
+  6_min_group: {cap: 0.001, min_cluster: 5}
+
+  # These need another option to work, so compare them with the row named
+  7_multi_scale:              # with 4_pca
+    cap: 0.001
+    pca: 256
+    datasets: [XeniumPR11_baysor_cell_centered_112_um_50_mpp, XeniumPR11_baysor_cell_centered_56_um_25_mpp, XeniumPR11_baysor_cell_centered_28_um_25_mpp]
+  8_glia_weight: {cap: 0.001, two_stage: true, free_glia_weight: 2.0}    # with 1_two_stage
+  9_no_false_group: {cap: 0.001, min_cluster: 5, max_false_groups: 0}   # with 6_min_group
+
+  # Candidate: 6_smooth of the first run without ROI balancing, hard negatives and glia weight
+  10_combined:
+    cap: 0.001
+    two_stage: true
+    pca: 256
+    smooth_um: 25
+    datasets: [XeniumPR11_baysor_cell_centered_112_um_50_mpp, XeniumPR11_baysor_cell_centered_56_um_25_mpp, XeniumPR11_baysor_cell_centered_28_um_25_mpp]

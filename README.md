@@ -173,7 +173,7 @@ unless `--overwrite` is given. `--sample-ids` limits the samples. `--log-normali
 | File | Contents |
 |---|---|
 | `results.json` | Ensemble (mean of split models) on all cells pooled; same schema as a benchmark split's `results.json` (per-gene Pearson/Spearman, means, L2 and R² quartiles) |
-| `results_kfold.json` | Each split model scored on the same data and merged as in the benchmark (`pearson_mean`/`pearson_std` across models, per-gene mean/std) |
+| `results_kfold.json` | Each split model scored on the same data and merged as in the benchmark (`pearson_mean`/`pearson_std` across models, per-gene mean/std). Undefined correlations (constant genes) are skipped and counted in `n_undefined` |
 | `summary.json` | Pooled ensemble metrics, counts and settings |
 | `per_sample_results.csv`, `per_sample/<id>.json` | Ensemble metrics per sample |
 | `per_gene_results.csv` | Per-gene Pearson/Spearman pooled, per split model and per sample |

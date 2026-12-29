@@ -460,7 +460,6 @@ def evaluate(
     from gutdecoder.bench.benchmark import merge_fold_results
     from gutdecoder.bench.trainer import _compute_metrics
     from hest.bench.utils.file_utils import save_pkl
-    from operator import itemgetter
 
     dir_models_and_results = os.path.join(results_root, model_directory_path)
     logger.info(f"Evaluating models from {dir_models_and_results} on {data_dir}")
@@ -552,7 +551,6 @@ def evaluate(
                          for i in range(len(model_names))]
     kfold = merge_fold_results(per_model_results)
     kfold["model_names"] = list(model_names)
-    kfold["pearson_corrs"] = sorted(kfold["pearson_corrs"], key=itemgetter("mean"), reverse=True)
     with open(os.path.join(out_dir, "results_kfold.json"), "w") as f:
         json.dump(kfold, f, sort_keys=True, indent=4)
 

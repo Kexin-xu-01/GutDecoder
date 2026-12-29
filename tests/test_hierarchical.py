@@ -190,7 +190,7 @@ def test_run_compares_variants_and_keeps_the_classification_layout(tmp_path):
     assert chosen["free_training_samples"] == ["s0"]
 
     with pytest.raises(ValueError, match="both training and test"):
-        run_hierarchical([first], tmp_path / "r2", tmp_path / "emb", "enc", variants, **{**args, "patients": dict.fromkeys(ids, "p")})
+        run_hierarchical([first, second], tmp_path / "r2", tmp_path / "emb", "enc", variants, **{**args, "patients": dict.fromkeys(ids, "p")})
 
 
 def test_baseline_variant_equals_the_existing_classifier(tmp_path):

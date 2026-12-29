@@ -148,6 +148,7 @@ def benchmark_grid(args, device, model_names, datasets: List[str], save_dir, sli
                 'encoder_name': model_name,
                 'pearson_mean': enc_results['pearson_mean'], 
                 'pearson_std': enc_results['pearson_std'], 
+                'n_undefined': enc_results['n_undefined'],
             })
             
         with open(os.path.join(save_dir, dataset, 'enc_results.json'), 'w') as f:
@@ -293,27 +294,35 @@ def predict_single_split_tile_slide_fusion(
 
 
 def merge_fold_results(arr):
-    aggr_dict = {}
-    for dict in arr:
-        for item in dict['pearson_corrs']:
-            gene_name = item['name']
-            correlation = item['pearson_corr']
-            aggr_dict[gene_name] = aggr_dict.get(gene_name, []) + [correlation]
-    
-    aggr_results = []
-    all_corrs = []
-    for key, value in aggr_dict.items():
-        aggr_results.append({
-            "name": key,
-            "pearson_corrs": value,
-            "mean": np.mean(value),
-            "std": np.std(value)
+    """Merge the metrics of all splits.
+
+    A gene that is constant in a test set has no Pearson correlation (NaN). It is skipped, not scored as 0, and
+    counted in ``n_undefined``. ``pearson_std`` is the SD over splits, i.e. over patients if each split holds one out.
+    """
+    corrs = {}
+    for result in arr:
+        for item in result['pearson_corrs']:
+            corrs.setdefault(item['name'], []).append(item['pearson_corr'])
+
+    genes = []
+    for name, values in corrs.items():
+        defined = [v for v in values if not np.isnan(v)]
+        genes.append({
+            "name": name,
+            "pearson_corrs": values,
+            "mean": np.mean(defined) if defined else float('nan'),
+            "std": np.std(defined) if defined else float('nan'),
         })
-        all_corrs += value
-        
-    mean_per_split = [d['pearson_mean'] for d in arr]    
-        
-    return {"pearson_corrs": aggr_results, "pearson_mean": np.mean(mean_per_split), "pearson_std": np.std(mean_per_split), "mean_per_split": mean_per_split}
+    genes.sort(key=lambda g: (not np.isnan(g["mean"]), g["mean"]), reverse=True)  # never-defined genes last
+
+    n_undefined = [int(sum(np.isnan(item['pearson_corr']) for item in result['pearson_corrs'])) for result in arr]
+    if any(n_undefined):
+        logger.warning(f"Skipped {sum(n_undefined)} undefined Pearson correlations (constant genes); per split: {n_undefined}")
+
+    mean_per_split = [result['pearson_mean'] for result in arr]
+    return {"pearson_corrs": genes, "pearson_mean": np.mean(mean_per_split), "pearson_std": np.std(mean_per_split),
+            "mean_per_split": mean_per_split, "n_undefined": sum(n_undefined), "n_undefined_per_split": n_undefined}
+
 
 def _load_split_assets(train_df, test_df, args, bench_data_root, embedding_dir,
                        genes, slide_emb_root, fusion):
@@ -720,9 +729,6 @@ def predict_folds(args, exp_save_dir, model_name, dataset_name, device, bench_da
         
     kfold_results = merge_fold_results(libprobe_results_arr)
     with open(os.path.join(exp_save_dir, f'results_kfold.json'), 'w') as f:
-        p_corrs = kfold_results['pearson_corrs']
-        p_corrs = sorted(p_corrs, key=itemgetter('mean'), reverse=True)
-        kfold_results['pearson_corrs'] = p_corrs
         json.dump(kfold_results, f, sort_keys=True, indent=4)
         
     return kfold_results

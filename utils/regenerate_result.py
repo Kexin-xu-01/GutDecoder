@@ -27,6 +27,10 @@ the original HEST evaluation methodology.
 #   - dataset_results.csv  : flat table of all datasets and models
 
 # Notes
+# - pearson_mean is the mean over genes of each gene's mean over the splits where its correlation is defined.
+# - pearson_std is the SD over splits (over patients if each split holds one out), as in the benchmark itself.
+#   Files regenerated before 2026-12-29 have the SD over genes instead.
+# - n_undefined counts the skipped correlations (genes that are constant in a test set).
 # - This script is intended to be run AFTER HEST model evaluation.
 # - It is safe to re-run; outputs will be overwritten deterministically.
 # - Results are consistent with the original HEST benchmark definitions:
@@ -106,6 +110,14 @@ def fix_results_kfold(results_path):
     return data
 
 
+def split_summary(genes):
+    """SD over splits of the mean correlation, and the number of undefined correlations."""
+    if not genes:
+        return None, 0
+    corrs = np.array([g["pearson_corrs"] for g in genes], dtype=float)  # genes x splits, None becomes NaN
+    return safe_std([np.nan if (m := safe_mean(split)) is None else m for split in corrs.T]), int(np.isnan(corrs).sum())
+
+
 def is_dataset_dir(p: Path) -> bool:
     """
     Return True when `p` should be treated as a dataset directory.
@@ -141,12 +153,13 @@ def regenerate_enc_results(dataset_dir):
             if g["mean"] is not None
         ]
         pearson_mean = safe_mean(gene_means)
-        pearson_std = safe_std(gene_means)
+        pearson_std, n_undefined = split_summary(fixed_data.get("pearson_corrs", []))
 
         enc_results["results"].append({
             "encoder_name": model_dir.name,
             "pearson_mean": pearson_mean,
-            "pearson_std": pearson_std
+            "pearson_std": pearson_std,
+            "n_undefined": n_undefined
         })
 
     # sort encoders by pearson_mean descending
