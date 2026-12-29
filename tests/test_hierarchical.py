@@ -4,8 +4,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from gutdecoder.bench.hierarchical import (GLIA, NEURON, OTHER, Cells, NicheModel, Variant, call_labels,
-                                           choose_thresholds, inner_folds, keep_groups, run_hierarchical, smooth)
+from gutdecoder.bench.hierarchical import (GLIA, NEURON, OTHER, Cells, NicheModel, Variant, call_labels, choose_thresholds,
+                                           combine, compare_pcs, inner_folds, keep_groups, run_hierarchical, smooth)
 from gutdecoder.bench.niche_eval import cap_threshold, load_run, sample_table, summarise
 
 NAMES = {"neuron": "Neuron niche", "glia": "Glia niche"}
@@ -82,27 +82,44 @@ def test_inner_folds_keep_patients_together():
 
 
 @pytest.mark.parametrize("options", [
-    {}, {"two_stage": True}, {"two_stage": True, "balance_samples": True, "max_train_per_class": 100,
-                              "hard_negatives": 60, "free_glia_weight": 2.0}, {"datasets": ["a", "b"], "pca": 6}])
+    {}, {"two_stage": "multiply"}, {"two_stage": "gate"}, {"two_stage": "gate", "gate_um": 5, "smooth_um": 5},
+    {"datasets": ["a", "b"], "pca": 6}, {"datasets": ["a", "b"], "pca": 5, "pca_per_scale": True}])
 def test_model_finds_neurons_and_probabilities_sum_to_one(options):
     cells, v = _cells(), Variant(**options)
     model = NicheModel(v, v.datasets or ["a"]).fit(cells, cells.rows_of(["s0", "s1", "s2"]))
     rows = cells.rows_of(["s3", "s4", "s5"])
-    proba = model.predict_smoothed(cells, rows)
+    raw = model.predict(cells, rows)
+    np.testing.assert_allclose(raw, model.predict(cells, rows, chunk=100))
+    proba = combine(raw, cells.samples[rows], cells.xy[rows], v, gate=0.5)
     np.testing.assert_allclose(proba.sum(axis=1), 1)
-    np.testing.assert_allclose(proba, np.concatenate([model.predict(cells, r) for r in np.array_split(rows, 7)]))
     assert (proba.argmax(axis=1) == cells.y[rows]).mean() > 0.95
 
 
-def test_hard_negatives_are_training_cells_away_from_neurons():
+def test_gate_uses_neuron_vs_glia_only_inside_ens():
+    # The second cell looks like a neuron but is not ENS; the third is ENS and undecided.
+    raw = np.array([[.9, .8], [.1, .99], [.6, .5]])
+    samples, xy = np.array(["a"] * 3, dtype=object), np.array([[0, 0], [5, 0], [500, 0.]])
+    gated = combine(raw, samples, xy, Variant(two_stage="gate"), gate=0.5)
+    np.testing.assert_allclose(gated, [[.8, .2, 0], [0, 0, 1], [.5, .5, 0]])
+    np.testing.assert_allclose(combine(raw, samples, xy, Variant(two_stage="multiply"))[:, NEURON], [.72, .099, .3])
+    # By region, the first two cells share a mean P(ENS) of 0.5 and are both judged.
+    region = combine(raw, samples, xy, Variant(two_stage="gate", gate_um=10), gate=0.5)
+    np.testing.assert_allclose(region[:, NEURON], [.8, .99, .5])
+    called = call_labels(gated, samples, xy, Variant(two_stage="gate"), {"gate": .5, "neuron": .7, "glia": None})
+    assert called.tolist() == [NEURON, OTHER, GLIA]
+    for bad in ({"two_stage": "gate", "threshold": "argmax"}, {"gate_um": 5}, {"pca_per_scale": True}, {"two_stage": True}):
+        with pytest.raises(ValueError):
+            Variant(**bad)
+
+
+def test_pc_table_finds_what_patch_sizes_share():
     cells = _cells()
-    train = cells.rows_of(["s0", "s1"])
-    v = Variant(two_stage=True, hard_negatives=40, hard_margin_um=50)
-    hard = NicheModel(v, ["a"]).fit(cells, train)._hard_negatives(cells, train)
-    assert len(hard) and np.isin(hard, train).all() and (cells.y[hard] != NEURON).all()
-    neurons = cells.xy[(cells.samples == "s1") & (cells.y == NEURON)]
-    near = cells.xy[hard[cells.samples[hard] == "s1"]]
-    assert np.linalg.norm(near[:, None] - neurons[None], axis=2).min() > 50
+    cells.features["b"] = cells.features["a"] @ np.linalg.qr(np.random.default_rng(0).normal(size=(6, 6)))[0]
+    cells.features["c"] = np.random.default_rng(1).normal(size=cells.features["a"].shape)
+    table = compare_pcs(cells, np.arange(len(cells.y)), ["a", "b", "c"], k=6)
+    a = table[table["dataset"] == "a"]
+    assert len(table) == 18 and (a["shared_b"] > .99).all() and (a["shared_c"] < .1).all()
+    assert a["auroc_ens"].max() > .9
 
 
 def test_model_names_missing_class():
@@ -111,24 +128,34 @@ def test_model_names_missing_class():
         NicheModel(Variant(), ["a"]).fit(cells, cells.rows_of(["s0", "s3"]))
 
 
-@pytest.mark.parametrize("min_cluster, max_groups", [(1, None), (3, None), (3, 0)])
-def test_chosen_threshold_is_the_lowest_within_the_cap(min_cluster, max_groups):
+@pytest.mark.parametrize("min_cluster", [1, 3])
+@pytest.mark.parametrize("rule", ["f1", "capped"])
+def test_cut_offs_follow_the_rule_and_ignore_which_samples_are_free(rule, min_cluster):
     cells = _cells()
-    rng = np.random.default_rng(1)
-    proba = rng.dirichlet([1, 1, 3], len(cells.y))
-    proba[cells.y == NEURON] = [.97, .02, .01]
-    v = Variant(cap=0.02, min_cluster=min_cluster, link_um=150, max_false_groups=max_groups)
+    proba = np.random.default_rng(1).dirichlet([1, 1, 3], len(cells.y))
+    neuron = cells.y == NEURON
+    proba[neuron] = [.97, .02, .01]
+    v = Variant(threshold=rule, cap=0.02, min_cluster=min_cluster, link_um=150)
     t = choose_thresholds(proba, cells.y, cells.samples, cells.xy, v)
-    assert t["free_training_samples"] == ["s0", "s3"]
     called = call_labels(proba, cells.samples, cells.xy, v, t) == NEURON
-    free = [cells.samples == s for s in ("s0", "s3")]
-    assert all(called[m].mean() <= 0.02 for m in free)
-    if max_groups == 0:
-        assert not any(called[m].any() for m in free)
-    if min_cluster == 1:
-        lower = {**t, "neuron": t["neuron"] - 1e-3}
-        wider = call_labels(proba, cells.samples, cells.xy, v, lower) == NEURON
-        assert wider.sum() >= called.sum() and called[cells.y == NEURON].all()
+    assert called[neuron].mean() > .9
+    assert called[~neuron].mean() <= 0.02
+    if min_cluster == 1:  # the same cells, dealt to samples at random, so that no sample is free
+        mixed = np.random.default_rng(2).permutation(cells.samples)
+        assert choose_thresholds(proba, cells.y, mixed, cells.xy, v) == t
+
+
+def test_neighbourhood_counts_and_ganglia():
+    from gutdecoder.bench.niche_neighbourhood import ganglion_groups, ganglion_table, neighbourhood_counts, neighbourhood_table
+    xy = np.array([[0, 0], [10, 0], [20, 0], [500, 0], [505, 0.]])
+    y = np.array([NEURON, NEURON, GLIA, NEURON, OTHER])
+    counts = neighbourhood_counts(xy, y, 12)
+    assert counts.tolist() == [[2, 0, 0], [2, 1, 0], [1, 1, 0], [1, 0, 1], [1, 0, 1]]
+    table = neighbourhood_table(counts, y).set_index("centre")
+    assert table.loc["neuron", "median_within"] == 2 and table.loc["glia", "share_glia"] == .5
+    group = ganglion_groups(xy, y, link_um=12, min_cells=2)
+    assert group.tolist() == [0, 0, -1, -1, -1]
+    assert ganglion_table(xy, group)["long_side_um"].tolist() == [10]
 
 
 def _write_dataset(root, cells, name, shuffle=False):
@@ -173,7 +200,7 @@ def test_run_compares_variants_and_keeps_the_classification_layout(tmp_path):
     patients = {s: "p1" if s in ids[:3] else "p2" for s in ids}
     args = dict(neuron=NAMES["neuron"], glia=NAMES["glia"], patch_um=4, patients=patients)
     variants = {"baseline": {"threshold": "argmax"},
-                "full": {"two_stage": True, "datasets": ["small", "large"], "smooth_um": 5, "min_cluster": 3, "cap": 0.0}}
+                "full": {"two_stage": "gate", "datasets": ["small", "large"], "smooth_um": 5, "min_cluster": 3}}
     run, table = run_hierarchical([first, second], tmp_path / "results", tmp_path / "emb", "enc", variants, **args)
 
     assert table["variant"].tolist() == ["baseline"] * 2 + ["full"] * 2
@@ -187,7 +214,10 @@ def test_run_compares_variants_and_keeps_the_classification_layout(tmp_path):
     called = preds.groupby("split")["pred"].apply(lambda p: p.eq(NAMES["neuron"]).sum()).tolist()
     assert called == table.loc[table["variant"] == "full", "called"].tolist()  # thresholded, not argmax
     chosen = json.loads((run / "small" / "full" / "split0" / "thresholds.json").read_text())
-    assert chosen["free_training_samples"] == ["s0"]
+    assert set(chosen) == {"gate", "neuron", "glia"} and chosen["gate"] is not None
+    assert (table["neuron_rois"] == 2).all() and (table["neuron_rois_called"] == 2).all()
+    assert (table["free_rois_called"] == 0).all()
+    assert set(pd.read_csv(run / "small" / "pcs.csv")["dataset"]) == {"small", "large"}
 
     with pytest.raises(ValueError, match="both training and test"):
         run_hierarchical([first, second], tmp_path / "r2", tmp_path / "emb", "enc", variants, **{**args, "patients": dict.fromkeys(ids, "p")})

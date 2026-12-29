@@ -1,30 +1,29 @@
-"""Neuron / glia / other classification that limits neuron calls on neuron-free tissue.
+"""Neuron / glia / other classification from saved embeddings, with options that can be compared one by one.
 
-Works on embeddings saved by ``bench/classification.py`` (no GPU). Each *variant* is a set of options, so
-improvements can be added one at a time and compared on the same held-out patients:
+Works on embeddings saved by ``bench/classification.py`` (no GPU). Each *variant* is a set of options:
 
-    two_stage          P(neuron) = P(ENS) x P(neuron | ENS) instead of one three-class model
-    balance_samples    training cells are spread evenly over samples (ROIs)
-    hard_negatives     refit after adding this many non-neuron cells that scored highest for neuron
-    free_glia_weight   weight of glia cells from neuron-free samples when separating neuron from glia
+    two_stage          null: one three-class model
+                       "multiply": P(neuron) = P(ENS) x P(neuron | ENS)
+                       "gate": cells predicted ENS get P(neuron | ENS), all others are Other
+    gate_um            with "gate": judge the region, i.e. the mean P(ENS) of cells within this distance
     datasets           names of patch sizes to concatenate per cell (default: the first)
     pca                PCA components, or null
+    pca_per_scale      a separate PCA with ``pca`` components for each patch size, instead of one for all
     smooth_um          average probabilities over cells within this distance
     min_cluster        drop neuron calls in groups of fewer cells (linked within ``link_um``)
-    threshold          "capped": neuron cut-off from inner cross-validation on the training samples, the lowest
-                       that keeps false calls in every neuron-free training sample within ``cap``;
-                       "argmax": likeliest class, as in ``bench/classification.py``
-    cap                allowed share of cells called neuron per neuron-free sample
-    max_false_groups   also allow at most this many called groups per neuron-free sample (null = no limit)
+    threshold          "f1": neuron cut-off with the best F1; "capped": the one that finds most neuron cells while at
+                       most a share ``cap`` of all non-neuron cells is called; "argmax": likeliest class
 
-Test samples are never used to fit a model or choose a threshold. Choosing between variants by their test
+Cut-offs come from inner cross-validation on the training samples. Whether a sample (ROI) contains neurons at all
+is the question at test time, so it is used neither for training nor for a cut-off, only to report results.
+Test samples are never used to fit a model or choose a cut-off. Choosing between variants by their test
 results is still optimistic; confirm the chosen one on new patients.
 
     python -m gutdecoder.bench.hierarchical --config config.yaml
 
 Output has the layout of a classification run, with variants in place of encoders, so
-``vis.classification`` and ``load_predictions`` read it. Also written: ``comparison.csv``, ``samples.csv``
-and, per split, ``thresholds.json``.
+``vis.classification`` and ``load_predictions`` read it. Also written: ``comparison.csv``, ``samples.csv``,
+``pcs.csv`` (if there are several patch sizes) and, per split, ``thresholds.json``.
 """
 from __future__ import annotations
 
@@ -43,33 +42,37 @@ from gutdecoder.bench.classification import (METRICS, _collapse_labels, _decode,
                                              read_patch_labels)
 from gutdecoder.bench.niche_eval import sample_table, summarise
 
-__all__ = ["Variant", "Cells", "load_cells", "NicheModel", "choose_thresholds", "call_labels", "inner_folds",
-           "smooth", "keep_groups", "run_hierarchical"]
+__all__ = ["Variant", "Cells", "load_cells", "NicheModel", "combine", "choose_thresholds", "call_labels",
+           "inner_folds", "smooth", "keep_groups", "compare_pcs", "run_hierarchical"]
 
 NEURON, GLIA, OTHER = 0, 1, 2  # columns of every probability matrix
 
 
 @dataclass
 class Variant:
-    two_stage: bool = False
-    balance_samples: bool = False
-    hard_negatives: int = 0
-    hard_weight: float = 2.0
-    hard_margin_um: float = 50.0    # not taken this close to a neuron cell, where labels are uncertain
-    free_glia_weight: float = 1.0
+    two_stage: str | None = None
+    gate_um: float = 0.0
     datasets: list | None = None
     pca: int | None = None
+    pca_per_scale: bool = False
     smooth_um: float = 0.0
     min_cluster: int = 1
     link_um: float = 30.0
-    threshold: str = "capped"
+    threshold: str = "f1"
     cap: float = 0.001
-    max_false_groups: int | None = None
     max_train_per_class: int | None = 10000
 
     def __post_init__(self):
-        if self.threshold not in ("capped", "argmax"):
-            raise ValueError(f"threshold must be 'capped' or 'argmax', got {self.threshold!r}")
+        if self.two_stage not in (None, "multiply", "gate"):
+            raise ValueError(f"two_stage must be null, 'multiply' or 'gate', got {self.two_stage!r}")
+        if self.threshold not in ("f1", "capped", "argmax"):
+            raise ValueError(f"threshold must be 'f1', 'capped' or 'argmax', got {self.threshold!r}")
+        if self.two_stage == "gate" and self.threshold == "argmax":
+            raise ValueError("two_stage 'gate' needs a chosen cut-off: use threshold 'f1' or 'capped'")
+        if self.gate_um and self.two_stage != "gate":
+            raise ValueError("gate_um only applies to two_stage 'gate'")
+        if self.pca_per_scale and not self.pca:
+            raise ValueError("pca_per_scale needs pca, the components per patch size")
         if not 0 <= self.cap < 1:
             raise ValueError("cap must be in [0, 1)")
 
@@ -162,16 +165,21 @@ def _links(xy, radius):
     return cKDTree(xy).query_pairs(radius, output_type="ndarray")
 
 
+def neighbours(xy, radius_um):
+    """Sparse cells x cells matrix, 1 for cells within ``radius_um`` of each other and for the cell itself."""
+    from scipy import sparse
+    i, j = _links(xy, radius_um).T
+    n, me = len(xy), np.arange(len(xy))
+    return sparse.csr_matrix((np.ones(2 * len(i) + n), (np.r_[i, j, me], np.r_[j, i, me])), shape=(n, n))
+
+
 def smooth(proba, samples, xy, radius_um):
     """Mean probability over the cells within ``radius_um`` in the same sample, itself included."""
-    from scipy import sparse
     if not radius_um:
         return proba
     out = np.empty_like(proba)
     for _, rows in _per_sample(samples):
-        i, j = _links(xy[rows], radius_um).T
-        n, me = len(rows), np.arange(len(rows))
-        near = sparse.csr_matrix((np.ones(2 * len(i) + n), (np.r_[i, j, me], np.r_[j, i, me])), shape=(n, n))
+        near = neighbours(xy[rows], radius_um)
         out[rows] = near @ proba[rows] / np.asarray(near.sum(axis=1))
     return out
 
@@ -196,96 +204,78 @@ def keep_groups(called, samples, xy, min_cells, link_um):
 
 # ---------------------------------------------------------------- model
 
-def _spread(y, samples, max_per_class, rng):
-    """Up to ``max_per_class`` rows per class, as evenly over samples as their sizes allow."""
-    if max_per_class is None:
-        return np.arange(len(y))
-    keep = []
-    for c in np.unique(y):
-        pools = sorted((np.flatnonzero((y == c) & (samples == s)) for s in np.unique(samples[y == c])), key=len)
-        left = max_per_class
-        for k, pool in enumerate(pools):
-            n = min(len(pool), left // (len(pools) - k))
-            keep.append(rng.choice(pool, n, replace=False))
-            left -= n
-    return np.sort(np.concatenate(keep))
-
-
 class NicheModel:
-    """Classifier returning P(neuron), P(glia), P(other) for rows of ``Cells``."""
+    """One three-class model, or ENS vs other followed by neuron vs glia trained on ENS cells only."""
 
     def __init__(self, variant: Variant, names, seed: int = 1):
         self.variant, self.names, self.seed = variant, list(names), seed
 
-    def _classifier(self, X, y, weight):
+    def _classifier(self, widths):
         v = self.variant
-        model = _make_classifier("logistic", self.seed, "balanced", "PCA" if v.pca else None, v.pca)
-        # Unweighted fits match bench.classification exactly.
-        return model.fit(X, y) if np.all(weight == 1) else model.fit(X, y, clf__sample_weight=weight)
-
-    def _fit(self, cells, rows, weight, free):
-        X, y = cells.take(rows, self.names), cells.y[rows]
-        if not self.variant.two_stage:
-            self.models = [self._classifier(X, y, weight)]
-            return
-        ens = y != OTHER
-        glia_weight = np.where((y == GLIA) & np.isin(cells.samples[rows], free), self.variant.free_glia_weight, 1.0)
-        self.models = [self._classifier(X, ens.astype(int), weight),
-                       self._classifier(X[ens], (y[ens] == NEURON).astype(int), (weight * glia_weight)[ens])]
+        if not v.pca_per_scale:
+            return _make_classifier("logistic", self.seed, "balanced", "PCA" if v.pca else None, v.pca)
+        from sklearn.compose import ColumnTransformer
+        from sklearn.decomposition import PCA
+        from sklearn.pipeline import Pipeline
+        from sklearn.preprocessing import StandardScaler
+        ends = np.cumsum(widths)
+        blocks = [(name, Pipeline([("scaler", StandardScaler()), ("pca", PCA(v.pca, random_state=self.seed))]),
+                   slice(int(end - width), int(end))) for name, width, end in zip(self.names, widths, ends)]
+        clf = _make_classifier("logistic", self.seed, "balanced", None, None).named_steps["clf"]
+        return Pipeline([("pca", ColumnTransformer(blocks)), ("clf", clf)])
 
     def fit(self, cells: Cells, rows):
-        v, rng = self.variant, np.random.default_rng(self.seed)
         rows = np.asarray(rows)
-        y, samples = cells.y[rows], cells.samples[rows]
-        missing = {NEURON, GLIA, OTHER} - set(np.unique(y).tolist())
+        missing = {NEURON, GLIA, OTHER} - set(np.unique(cells.y[rows]).tolist())
         if missing:
-            raise ValueError(f"Training samples {sorted(set(samples))} lack class(es) "
+            raise ValueError(f"Training samples {sorted(set(cells.samples[rows]))} lack class(es) "
                              f"{[('neuron', 'glia', 'other')[m] for m in sorted(missing)]}")
-        free = [s for s, r in _per_sample(samples) if not (y[r] == NEURON).any()]
-        picked = rows[_spread(y, samples, v.max_train_per_class, rng) if v.balance_samples
-                      else _subsample_per_class(y, v.max_train_per_class, rng)]
-        weight = np.ones(len(picked))
-        self._fit(cells, picked, weight, free)
-        if v.hard_negatives:
-            hard = self._hard_negatives(cells, rows)
-            weight[np.isin(picked, hard)] = v.hard_weight
-            new = np.setdiff1d(hard, picked)
-            picked = np.concatenate([picked, new])
-            weight = np.concatenate([weight, np.full(len(new), v.hard_weight)])
-            self._fit(cells, picked, weight, free)
+        rows = rows[_subsample_per_class(cells.y[rows], self.variant.max_train_per_class,
+                                         np.random.default_rng(self.seed))]
+        X, y = cells.take(rows, self.names), cells.y[rows]
+        widths = [cells.features[n].shape[1] for n in self.names]
+        if self.variant.two_stage:
+            ens = y != OTHER
+            self.models = [self._classifier(widths).fit(X, ens.astype(int)),
+                           self._classifier(widths).fit(X[ens], (y[ens] == NEURON).astype(int))]
+        else:
+            self.models = [self._classifier(widths).fit(X, y)]
         return self
 
-    def _hard_negatives(self, cells, rows):
-        """Non-neuron training cells most like neurons, an equal number per sample."""
-        from scipy.spatial import cKDTree
-        found, samples = [], list(_per_sample(cells.samples[rows]))
-        for _, r in samples:
-            r = rows[r]
-            neuron = cells.y[r] == NEURON
-            candidates = r[~neuron]
-            if neuron.any() and len(candidates):
-                distance, _ = cKDTree(cells.xy[r[neuron]]).query(cells.xy[candidates])
-                candidates = candidates[distance > self.variant.hard_margin_um]
-            if len(candidates):
-                score = self.predict(cells, candidates)[:, NEURON]
-                found.append(candidates[np.argsort(-score, kind="stable")[:max(1, self.variant.hard_negatives // len(samples))]])
-        return np.concatenate(found) if found else np.array([], dtype=int)
-
     def predict(self, cells: Cells, rows, chunk=50000):
+        """P(neuron), P(glia), P(other) per cell; with two stages P(ENS), P(neuron | ENS). See ``combine``."""
         rows = np.asarray(rows)
-        out = np.empty((len(rows), 3))
+        out = np.empty((len(rows), 2 if self.variant.two_stage else 3))
         for start in range(0, len(rows), chunk):
             part = slice(start, start + chunk)
             X = cells.take(rows[part], self.names)
             if self.variant.two_stage:
-                ens, neuron = (m.predict_proba(X)[:, 1] for m in self.models)
-                out[part] = np.column_stack([ens * neuron, ens * (1 - neuron), 1 - ens])
+                out[part] = np.column_stack([m.predict_proba(X)[:, 1] for m in self.models])
             else:
                 out[part] = self.models[0].predict_proba(X)  # classes 0, 1, 2 = column order
         return out
 
-    def predict_smoothed(self, cells: Cells, rows):
-        return smooth(self.predict(cells, rows), cells.samples[rows], cells.xy[rows], self.variant.smooth_um)
+
+def _ens_score(raw, samples, xy, variant):
+    return smooth(raw[:, :1], samples, xy, max(variant.gate_um, variant.smooth_um))[:, 0]
+
+
+def combine(raw, samples, xy, variant: Variant, gate=None):
+    """P(neuron), P(glia), P(other) from the output of ``NicheModel.predict``, smoothed as the variant asks.
+
+    With "gate", neuron vs glia is only judged, and only averaged, among cells whose P(ENS) reaches ``gate``.
+    """
+    if not variant.two_stage:
+        return smooth(raw, samples, xy, variant.smooth_um)
+    ens, neuron = raw.T
+    if variant.two_stage == "multiply":
+        return smooth(np.column_stack([ens * neuron, ens * (1 - neuron), 1 - ens]), samples, xy, variant.smooth_um)
+    inside = _ens_score(raw, samples, xy, variant) >= gate
+    neuron = smooth(raw[inside, 1:], samples[inside], xy[inside], variant.smooth_um)[:, 0]
+    out = np.zeros((len(raw), 3))
+    out[~inside, OTHER] = 1
+    out[inside, NEURON], out[inside, GLIA] = neuron, 1 - neuron
+    return out
 
 
 # ---------------------------------------------------------------- thresholds
@@ -307,60 +297,103 @@ def inner_folds(sample_ids, patients: dict, max_folds: int = 5):
 
 
 def _out_of_fold(cells, sample_ids, patients, variant, names, seed):
-    """Probabilities for every training cell from a model that did not see its patient (or sample)."""
+    """Raw model output for every training cell from a model that did not see its patient (or sample)."""
     rows = cells.rows_of(sample_ids)
-    proba = np.empty((len(rows), 3))
+    raw = np.empty((len(rows), 2 if variant.two_stage else 3))
     for fold in inner_folds(sample_ids, patients):
         held = np.isin(cells.samples[rows], fold)
-        model = NicheModel(variant, names, seed).fit(cells, rows[~held])
-        proba[held] = model.predict_smoothed(cells, rows[held])
-    return rows, proba
+        raw[held] = NicheModel(variant, names, seed).fit(cells, rows[~held]).predict(cells, rows[held])
+    return rows, raw
 
 
 def _neuron_calls(score, threshold, samples, xy, variant):
     called = score >= threshold
-    kept, groups = keep_groups(called, samples, xy, variant.min_cluster, variant.link_um)
-    return kept, groups
+    return called if variant.min_cluster <= 1 else keep_groups(called, samples, xy, variant.min_cluster, variant.link_um)[0]
 
 
-def choose_thresholds(proba, y, samples, xy, variant: Variant) -> dict:
-    """Neuron cut-off within the cap on neuron-free samples; glia cut-off with the best F1 on the rest."""
+def _best_f1(truth, score):
     from sklearn.metrics import precision_recall_curve
-    free = [s for s, r in _per_sample(samples) if not (y[r] == NEURON).any()]
-    if free:
-        use = np.isin(samples, free)
-    else:
-        logger.warning("No neuron-free training sample: the cap is applied to non-neuron cells of all samples")
-        use = y != NEURON
-    score, where, pos = proba[use, NEURON], samples[use], xy[use]
-    sizes = {s: len(r) for s, r in _per_sample(where)}
-
-    def within(t):
-        kept, groups = _neuron_calls(score, t, where, pos, variant)
-        rates_ok = all(kept[r].sum() <= variant.cap * sizes[s] for s, r in _per_sample(where))
-        return rates_ok and (variant.max_false_groups is None or max(groups.values()) <= variant.max_false_groups)
-
-    # A higher cut-off never adds a call, so the lowest one within the cap is found by bisection. The group
-    # count is not strictly monotone (a group can split in two), so then the result is safe but maybe not lowest.
-    options = np.r_[0.0, np.nextafter(np.unique(score), np.inf)]
-    low, high = 0, len(options) - 1  # the last option calls nothing
-    while low < high:
-        middle = (low + high) // 2
-        low, high = (low, middle) if within(options[middle]) else (middle + 1, high)
-    neuron = float(options[low])
-
-    rest = ~_neuron_calls(proba[:, NEURON], neuron, samples, xy, variant)[0]
-    precision, recall, cuts = precision_recall_curve(y[rest] == GLIA, proba[rest, GLIA])
+    precision, recall, cuts = precision_recall_curve(truth, score)
     f1 = 2 * precision * recall / np.maximum(precision + recall, 1e-12)
-    return {"neuron": neuron, "glia": float(cuts[f1[:-1].argmax()]), "free_training_samples": free}
+    return float(cuts[f1[:-1].argmax()])
+
+
+def _neuron_cut(score, truth, samples, xy, variant, n_options=200):
+    """Cut-off by the variant's rule, over all cells together: no sample is treated differently from another."""
+    ranked = np.sort(score)[::-1]
+    # Cut-offs that call from 1 cell up to 10 times the true number, in steps of a few percent.
+    ranks = np.unique(np.geomspace(1, min(len(ranked), 10 * truth.sum()), n_options).astype(int)) - 1
+    nothing = float(np.nextafter(ranked[0], np.inf))
+    best, cut = 0.0, nothing
+    for t in np.unique(ranked[ranks]):
+        if t <= 0:
+            continue
+        called = _neuron_calls(score, t, samples, xy, variant)
+        hits = int((called & truth).sum())
+        if variant.threshold == "f1":
+            value = 2 * hits / (called.sum() + truth.sum())
+        else:
+            value = hits if (called & ~truth).sum() <= variant.cap * (~truth).sum() else 0
+        if value > best:
+            best, cut = value, float(t)
+    if cut == nothing:
+        logger.warning("No neuron cut-off meets the rule on the training samples: nothing will be called neuron")
+    return cut
+
+
+def choose_thresholds(raw, y, samples, xy, variant: Variant) -> dict:
+    """Cut-offs for ENS (with "gate"), neuron and glia from out-of-fold output of the training samples."""
+    gate = _best_f1(y != OTHER, _ens_score(raw, samples, xy, variant)) if variant.two_stage == "gate" else None
+    proba = combine(raw, samples, xy, variant, gate)
+    neuron = _neuron_cut(proba[:, NEURON], y == NEURON, samples, xy, variant)
+    glia = None  # with "gate", every other cell inside is glia
+    if gate is None:
+        rest = ~_neuron_calls(proba[:, NEURON], neuron, samples, xy, variant)
+        glia = _best_f1(y[rest] == GLIA, proba[rest, GLIA])
+    return {"gate": gate, "neuron": neuron, "glia": glia}
 
 
 def call_labels(proba, samples, xy, variant: Variant, thresholds=None):
     """Class called for each cell."""
     if thresholds is None:
         return proba.argmax(axis=1)
-    neuron, _ = _neuron_calls(proba[:, NEURON], thresholds["neuron"], samples, xy, variant)
-    return np.where(neuron, NEURON, np.where(proba[:, GLIA] >= thresholds["glia"], GLIA, OTHER))
+    neuron = _neuron_calls(proba[:, NEURON], thresholds["neuron"], samples, xy, variant)
+    glia = proba[:, OTHER] < 1 if variant.two_stage == "gate" else proba[:, GLIA] >= thresholds["glia"]
+    return np.where(neuron, NEURON, np.where(glia, GLIA, OTHER))
+
+
+# ---------------------------------------------------------------- principal components
+
+def _auroc(truth, score):
+    from sklearn.metrics import roc_auc_score
+    a = roc_auc_score(truth, score)
+    return float(max(a, 1 - a))  # the sign of a component is arbitrary
+
+
+def compare_pcs(cells: Cells, rows, names, k=50, max_per_class=10000, seed=1) -> pd.DataFrame:
+    """The first ``k`` components of each patch size, on a class-balanced sample of ``rows``.
+
+    One row per component: share of variance, how well it alone separates ENS from other and neuron from glia
+    (AUROC), and ``shared_<name>``, the share of its variance explained by the first ``k`` of another patch size.
+    """
+    from sklearn.decomposition import PCA
+    from sklearn.preprocessing import StandardScaler
+    rows = np.asarray(rows)
+    rows = rows[_subsample_per_class(cells.y[rows], max_per_class, np.random.default_rng(seed))]
+    y, scores, tables = cells.y[rows], {}, []
+    ens = y != OTHER
+    for name in names:
+        pca = PCA(k, random_state=seed)
+        S = pca.fit_transform(StandardScaler().fit_transform(cells.features[name][rows]))
+        scores[name] = S / np.linalg.norm(S, axis=0)
+        tables.append(pd.DataFrame({"dataset": name, "pc": np.arange(1, k + 1), "variance": pca.explained_variance_ratio_,
+                                    "auroc_ens": [_auroc(ens, c) for c in S.T],
+                                    "auroc_neuron_vs_glia": [_auroc(y[ens] == NEURON, c) for c in S[ens].T]}))
+    for name, table in zip(names, tables):
+        for other in names:
+            if other != name:  # components of one patch size are uncorrelated, so squared correlations add up
+                table[f"shared_{other}"] = ((scores[name].T @ scores[other]) ** 2).sum(axis=1)
+    return pd.concat(tables, ignore_index=True)
 
 
 # ---------------------------------------------------------------- run
@@ -427,18 +460,22 @@ def run_hierarchical(dataset_dirs, results_dir, embed_dir, encoder, variants: di
     out = run_dir / names[0]
     out.mkdir(parents=True)
     classes, perfs, comparison, tables = [neuron, glia, other_label], [], [], []
+    if len(names) > 1:
+        pd.concat([compare_pcs(cells, cells.rows_of(train), names, k=min(50, *(f.shape[1] for f in cells.features.values())),
+                               seed=seed).assign(split=i, training_patients=" ".join(sorted({patients[s] for s in train})))
+                   for i, (train, _) in enumerate(splits)]).to_csv(out / "pcs.csv", index=False)
     for name, v in variants.items():
         used, results = v.datasets or names[:1], []
         for i, (train, test) in enumerate(splits):
             logger.info(f"{name}, split {i}: testing on {sorted({patients[s] for s in test})}")
             thresholds = None
-            if v.threshold == "capped":
-                rows, proba = _out_of_fold(cells, train, patients, v, used, seed)
-                thresholds = choose_thresholds(proba, cells.y[rows], cells.samples[rows], cells.xy[rows], v)
+            if v.threshold != "argmax":
+                rows, raw = _out_of_fold(cells, train, patients, v, used, seed)
+                thresholds = choose_thresholds(raw, cells.y[rows], cells.samples[rows], cells.xy[rows], v)
             model = NicheModel(v, used, seed).fit(cells, cells.rows_of(train))
             rows = cells.rows_of(test)
-            proba = model.predict_smoothed(cells, rows)
             samples, xy = cells.samples[rows], cells.xy[rows]
+            proba = combine(model.predict(cells, rows), samples, xy, v, thresholds and thresholds["gate"])
             called = call_labels(proba, samples, xy, v, thresholds)
             settings = {"task": "classification", "label_col": label_col, "keep_classes": [neuron, glia],
                         "other_label": other_label, "encoder": encoder, "method": "logistic", "variant": name,
@@ -456,6 +493,10 @@ def run_hierarchical(dataset_dirs, results_dir, embed_dir, encoder, variants: di
             tables.append(table.assign(variant=name, split=i, patient=table["sample_id"].map(patients)))
             comparison.append({"variant": name, "split": i, **summarise(preds, neuron, report_cap),
                                "groups_in_free": int(table.loc[table["free"], "called_groups"].sum()),
+                               # ROI call: ganglionic if it has at least one called group
+                               "neuron_rois": int((~table["free"]).sum()),
+                               "neuron_rois_called": int((~table["free"] & (table["called_groups"] > 0)).sum()),
+                               "free_rois_called": int((table["free"] & (table["called_groups"] > 0)).sum()),
                                "glia_average_precision": summarise(preds, glia, report_cap)["average_precision"],
                                "macro_f1": results[-1]["macro_f1"]})
             logger.info(json.dumps(comparison[-1]))

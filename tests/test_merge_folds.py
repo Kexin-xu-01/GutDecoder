@@ -1,6 +1,7 @@
 import json
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from gutdecoder.bench.benchmark import merge_fold_results
@@ -23,7 +24,8 @@ def test_merge_skips_and_counts_undefined_correlations():
     assert genes["b"]["mean"] == pytest.approx(.2) and genes["b"]["std"] == pytest.approx(.1)
     assert np.isnan(genes["c"]["mean"])
     assert merged["pearson_mean"] == pytest.approx(np.mean(PER_SPLIT))
-    assert merged["pearson_std"] == pytest.approx(np.std(PER_SPLIT))
+    assert merged["pearson_std"] == merged["pearson_std_splits"] == pytest.approx(np.std(PER_SPLIT))
+    assert merged["pearson_std_genes"] == pytest.approx(np.std([.4, .2]))  # genes a and b
     assert merged["n_undefined_per_split"] == [1, 2, 1] and merged["n_undefined"] == 4
     # Never-defined genes sort last, and do not disturb the order of the others.
     assert [g["name"] for g in merged["pearson_corrs"]] == ["a", "b", "c"]
@@ -40,7 +42,7 @@ def test_merge_without_undefined_values_is_unchanged():
     assert merged["n_undefined"] == 0
 
 
-def test_regenerate_reports_sd_over_splits_and_undefined_count(tmp_path):
+def test_regenerate_reports_the_same_sds_as_the_benchmark(tmp_path):
     # An older result: a single NaN gene made the mean of its split NaN.
     folder = tmp_path / "run" / "ds" / "enc"
     folder.mkdir(parents=True)
@@ -52,5 +54,9 @@ def test_regenerate_reports_sd_over_splits_and_undefined_count(tmp_path):
         regenerate_all_results(tmp_path / "run")
         result = json.loads((tmp_path / "run" / "ds" / "enc_results.json").read_text())["results"][0]
         assert result["pearson_mean"] == pytest.approx((.4 + .2) / 2)  # over genes
-        assert result["pearson_std"] == pytest.approx(np.std(PER_SPLIT))  # over splits, not over genes
+        assert result["pearson_std"] == result["pearson_std_splits"] == pytest.approx(np.std(PER_SPLIT))
+        assert result["pearson_std_genes"] == pytest.approx(np.std([.4, .2]))
+        table = pd.read_csv(tmp_path / "run" / "dataset_results.csv")
+        assert table.columns.tolist() == ["dataset", "enc_mean", "enc_std", "enc_std_genes", "enc_std_splits"]
+        assert table.iloc[0, 1:].tolist() == pytest.approx([.3, np.std(PER_SPLIT), np.std([.4, .2]), np.std(PER_SPLIT)])
         assert result["n_undefined"] == 4

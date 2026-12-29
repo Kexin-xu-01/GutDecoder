@@ -120,16 +120,17 @@ It writes the counterparts of the expression plots with F1 instead of Pearson (`
 ### Limit neuron calls on neuron-free tissue
 
 `bench/hierarchical.py` classifies neuron niche / glia niche / other from embeddings that `bench/classification.py`
-has saved. It chooses the neuron cut-off on training samples only, so that false calls in every neuron-free training
-ROI stay within a cap. Variants (two stages, hard negatives, several patch sizes, spatial filtering) are compared on
-the same held-out patients:
+has saved. Cut-offs are chosen on training samples only, without using which ROIs contain neurons. Variants (one or two
+stages, several patch sizes, smoothing, group filter) are compared on the same held-out patients, with false calls on
+neuron-free ROIs. `bench/niche_neighbourhood.py` counts cells per radius and describes ganglia, to choose distances:
 
 ```bash
+python -m gutdecoder.bench.niche_neighbourhood --config <config.yaml>
 python -m gutdecoder.bench.hierarchical --config <config.yaml>   # -> <run>/<dataset>/comparison.csv
 python -m gutdecoder.bench.niche_eval <run>/<dataset>/<encoder> --target "Neural niche (neuron-containing)"
 ```
 
-The second command reports any classification run per ROI, with false calls on neuron-free ROIs.
+The last command reports any classification run per ROI, with false calls on neuron-free ROIs.
 
 ### Predict expression on new slides
 
@@ -173,7 +174,7 @@ unless `--overwrite` is given. `--sample-ids` limits the samples. `--log-normali
 | File | Contents |
 |---|---|
 | `results.json` | Ensemble (mean of split models) on all cells pooled; same schema as a benchmark split's `results.json` (per-gene Pearson/Spearman, means, L2 and R² quartiles) |
-| `results_kfold.json` | Each split model scored on the same data and merged as in the benchmark (`pearson_mean`/`pearson_std` across models, per-gene mean/std). Undefined correlations (constant genes) are skipped and counted in `n_undefined` |
+| `results_kfold.json` | Each split model scored on the same data and merged as in the benchmark (`pearson_mean`/`pearson_std` across models, per-gene mean/std). Undefined correlations (constant genes) are skipped and counted in `n_undefined`; `pearson_std_splits` and `pearson_std_genes` are the SDs over models and over genes |
 | `summary.json` | Pooled ensemble metrics, counts and settings |
 | `per_sample_results.csv`, `per_sample/<id>.json` | Ensemble metrics per sample |
 | `per_gene_results.csv` | Per-gene Pearson/Spearman pooled, per split model and per sample |

@@ -148,6 +148,8 @@ def benchmark_grid(args, device, model_names, datasets: List[str], save_dir, sli
                 'encoder_name': model_name,
                 'pearson_mean': enc_results['pearson_mean'], 
                 'pearson_std': enc_results['pearson_std'], 
+                'pearson_std_genes': enc_results['pearson_std_genes'],
+                'pearson_std_splits': enc_results['pearson_std_splits'],
                 'n_undefined': enc_results['n_undefined'],
             })
             
@@ -174,6 +176,9 @@ def benchmark_grid(args, device, model_names, datasets: List[str], save_dir, sli
             enc_name = result['encoder_name']
             row_dict[f'{enc_name}_mean'] = result['pearson_mean']
             row_dict[f'{enc_name}_std'] = result['pearson_std']
+        for result in dataset_perf['results']:  # after the other columns, so those keep their place
+            for kind in ('std_genes', 'std_splits'):
+                row_dict[f"{result['encoder_name']}_{kind}"] = result[f'pearson_{kind}']
         row_dicts.append(row_dict)
     df = pd.DataFrame(row_dicts)
     
@@ -297,7 +302,8 @@ def merge_fold_results(arr):
     """Merge the metrics of all splits.
 
     A gene that is constant in a test set has no Pearson correlation (NaN). It is skipped, not scored as 0, and
-    counted in ``n_undefined``. ``pearson_std`` is the SD over splits, i.e. over patients if each split holds one out.
+    counted in ``n_undefined``. ``pearson_std`` is the SD over splits, i.e. over patients if each split holds one out,
+    also given as ``pearson_std_splits``; ``pearson_std_genes`` is the SD over genes of each gene's mean.
     """
     corrs = {}
     for result in arr:
@@ -319,8 +325,10 @@ def merge_fold_results(arr):
     if any(n_undefined):
         logger.warning(f"Skipped {sum(n_undefined)} undefined Pearson correlations (constant genes); per split: {n_undefined}")
 
+    gene_means = [g["mean"] for g in genes if not np.isnan(g["mean"])]
     mean_per_split = [result['pearson_mean'] for result in arr]
     return {"pearson_corrs": genes, "pearson_mean": np.mean(mean_per_split), "pearson_std": np.std(mean_per_split),
+            "pearson_std_splits": np.std(mean_per_split), "pearson_std_genes": np.std(gene_means) if gene_means else float('nan'),
             "mean_per_split": mean_per_split, "n_undefined": sum(n_undefined), "n_undefined_per_split": n_undefined}
 
 

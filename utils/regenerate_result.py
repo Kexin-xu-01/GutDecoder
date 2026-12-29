@@ -28,8 +28,9 @@ the original HEST evaluation methodology.
 
 # Notes
 # - pearson_mean is the mean over genes of each gene's mean over the splits where its correlation is defined.
-# - pearson_std is the SD over splits (over patients if each split holds one out), as in the benchmark itself.
-#   Files regenerated before 2026-12-29 have the SD over genes instead.
+# - pearson_std is the SD over splits (over patients if each split holds one out), as in the benchmark itself, and
+#   is also given as pearson_std_splits. Files regenerated before 2026-12-29 have the SD over genes there instead.
+# - pearson_std_genes is the SD over genes of each gene's mean.
 # - n_undefined counts the skipped correlations (genes that are constant in a test set).
 # - This script is intended to be run AFTER HEST model evaluation.
 # - It is safe to re-run; outputs will be overwritten deterministically.
@@ -159,6 +160,8 @@ def regenerate_enc_results(dataset_dir):
             "encoder_name": model_dir.name,
             "pearson_mean": pearson_mean,
             "pearson_std": pearson_std,
+            "pearson_std_genes": safe_std(gene_means),
+            "pearson_std_splits": pearson_std,
             "n_undefined": n_undefined
         })
 
@@ -219,6 +222,8 @@ def regenerate_dataset_results(root_dir):
             std = r["pearson_std"]
             row[f"{encoder}_mean"] = mean
             row[f"{encoder}_std"] = std
+            for kind in ("std_genes", "std_splits"):
+                row[f"{encoder}_{kind}"] = r.get(f"pearson_{kind}")
 
             if mean is not None:
                 encoder_scores.setdefault(encoder, []).append(mean)
@@ -265,7 +270,7 @@ def regenerate_dataset_results(root_dir):
     # Final column order: dataset, then encoders in ordered_encoders (mean then std)
     cols = ["dataset"] + [c for enc in ordered_encoders for c in (f"{enc}_mean", f"{enc}_std")]
 
-    # If there are any other unexpected columns (e.g. encoders not in averages), append them
+    # If there are any other unexpected columns (e.g. the explicit SDs over genes and splits), append them
     extra_cols = [c for c in df.columns if c not in cols and c != "dataset"]
     cols = cols + sorted(extra_cols)
 
