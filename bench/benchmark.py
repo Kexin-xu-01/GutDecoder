@@ -106,6 +106,8 @@ class BenchmarkConfig:
     gene_list: str = 'var_50genes.json'
     method: str = 'ridge'
     alpha: Optional[float] = None
+    method_params: Optional[dict] = None
+    # Settings of bench.hurdle.HurdleMLP for method hurdle_mlp, e.g. {dropout: 0.5} (config file only)
     kfold: bool = False
     benchmark_encoders: bool = False
     embed_only: bool = False
@@ -495,6 +497,7 @@ def _fit_split(X_train, X_test, y_train, y_test, args, genes):
         genes=genes,
         alpha=args.alpha,
         method=args.method,
+        method_params=getattr(args, "method_params", None),
     )
 
     model_bundle["regression_model"] = reg

@@ -214,10 +214,10 @@ def _train_hurdle_ridge(X_train, X_test, y_train, alpha, genes=None):
     return reg.predict(X_test), reg
 
 
-def _train_hurdle_mlp(X_train, X_test, y_train, random_state):
+def _train_hurdle_mlp(X_train, X_test, y_train, random_state, params=None):
     from gutdecoder.bench.hurdle import HurdleMLP
 
-    reg = HurdleMLP(random_state=random_state).fit(X_train, y_train)
+    reg = HurdleMLP(random_state=random_state, **(params or {})).fit(X_train, y_train)
     return reg.predict(X_test), reg
 
 
@@ -289,10 +289,15 @@ def _compute_metrics(preds_all, y_test, genes=None):
 # Public dispatcher
 
 def train_test_reg(X_train, X_test, y_train, y_test,
-                   max_iter=1000, random_state=0, genes=None, alpha=None, method='ridge'):
-    """Train a regression model and evaluate it. Returns (results, dump, reg)."""
+                   max_iter=1000, random_state=0, genes=None, alpha=None, method='ridge', method_params=None):
+    """Train a regression model and evaluate it. Returns (results, dump, reg).
+
+    method_params: settings of HurdleMLP, e.g. {'dropout': 0.5}; no other method takes any."""
     if method not in _METHODS:
         raise ValueError(f"Unknown method '{method}'. Choose from: {list(_METHODS)}")
+
+    if method_params and method != 'hurdle_mlp':
+        raise ValueError(f"method_params only applies to hurdle_mlp, not {method!r}")
 
     fn = _METHODS[method]
     # ridge needs alpha/random_state/max_iter; rf/xgboost need random_state; mlp methods need none
@@ -302,8 +307,10 @@ def train_test_reg(X_train, X_test, y_train, y_test,
         preds_all, reg = fn(X_train, X_test, y_train, random_state)
     elif method == 'xgboost':
         preds_all, reg = fn(X_train, X_test, y_train, random_state)
-    elif method in ('mlp_sklearn', 'hurdle_mlp'):
+    elif method == 'mlp_sklearn':
         preds_all, reg = fn(X_train, X_test, y_train, random_state)
+    elif method == 'hurdle_mlp':
+        preds_all, reg = fn(X_train, X_test, y_train, random_state, method_params)
     elif method == 'hurdle_ridge':
         preds_all, reg = fn(X_train, X_test, y_train, alpha, genes)
     else:  # mlp_torch

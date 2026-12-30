@@ -209,19 +209,35 @@ class HurdleRidge(_HurdleBase):
 class HurdleMLP(_HurdleBase):
     """One network with two outputs per gene: a detection logit and a standardised level.
 
-    Layers and optimiser settings match the ``mlp_torch`` head.
+    The default layers and optimiser settings match the ``mlp_torch`` head.
+
+    scale_input: divide each input by its training SD (principal components have very different spreads).
+    expression_weight: weight of an extra loss on the final prediction, P(detected) * level, in units of each gene's SD.
+    n_nets: train this many networks from different seeds and average their two outputs.
     """
 
-    def __init__(self, random_state=0, epochs=40, batch_size=128, lr=1e-3):
+    def __init__(self, random_state=0, epochs=40, batch_size=128, lr=1e-3, hidden_dims=(1024, 512), dropout=0.2,
+                 weight_decay=0.01, scale_input=False, expression_weight=0.0, n_nets=1):
         self.random_state = random_state
         self.epochs = epochs
         self.batch_size = batch_size
         self.lr = lr
+        self.hidden_dims = hidden_dims
+        self.dropout = dropout
+        self.weight_decay = weight_decay
+        self.scale_input = scale_input
+        self.expression_weight = expression_weight
+        self.n_nets = n_nets
 
     def fit(self, X, y):
         from torch.utils.data import DataLoader, TensorDataset
 
         X, y = np.asarray(X, dtype=np.float32), _check_targets(y)
+        self.x_mean_ = self.x_sd_ = None
+        if self.scale_input:
+            sd = X.std(axis=0)
+            self.x_mean_, self.x_sd_ = X.mean(axis=0), np.where(sd > 0, sd, 1.0).astype(np.float32)
+            X = self._scale(X)
         detected = y > 0
         n_detected = detected.sum(axis=0)
         count = np.maximum(n_detected, 1)
@@ -235,37 +251,55 @@ class HurdleMLP(_HurdleBase):
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         cuda_devices = [torch.cuda.current_device()] if device.type == "cuda" else []
         # Seed here without changing the random state of the rest of the run.
-        with torch.random.fork_rng(devices=cuda_devices):
-            torch.manual_seed(self.random_state)
-            net = MLP(in_dim=X.shape[1], out_dim=2 * y.shape[1]).to(device)
-            optimizer = torch.optim.AdamW(net.parameters(), lr=self.lr)
-            bce = nn.BCEWithLogitsLoss()
-            loader = DataLoader(
-                TensorDataset(torch.tensor(X), torch.tensor(detected, dtype=torch.float32),
-                              torch.tensor(level, dtype=torch.float32)),
-                batch_size=self.batch_size, shuffle=True, drop_last=len(X) > self.batch_size,
-            )
-            net.train()
-            for epoch in range(self.epochs):
-                total_loss = 0.0
-                for xb, db, lb in loader:
-                    xb, db, lb = xb.to(device), db.to(device), lb.to(device)
-                    optimizer.zero_grad()
-                    logits, pred_level = net(xb).chunk(2, dim=1)
-                    level_loss = (db * (pred_level - lb) ** 2).sum() / db.sum().clamp(min=1)
-                    loss = bce(logits, db) + level_loss
-                    loss.backward()
-                    optimizer.step()
-                    total_loss += loss.item()
-                logger.debug(f"Epoch {epoch+1}, Loss {total_loss:.4f}")
-        # Kept on the CPU so that model.pkl can be loaded without a GPU.
-        self.net_ = net.cpu().eval()
+        dataset = TensorDataset(torch.tensor(X), torch.tensor(detected, dtype=torch.float32),
+                                torch.tensor(level, dtype=torch.float32))
+        if self.expression_weight:
+            y_sd = y.std(axis=0)
+            mean, sd, y_sd = (torch.tensor(v, dtype=torch.float32, device=device)
+                              for v in (self.level_mean_, self.level_sd_, np.where(y_sd > 0, y_sd, 1.0)))
+        self.nets_ = []
+        for i in range(self.n_nets):
+            with torch.random.fork_rng(devices=cuda_devices):
+                torch.manual_seed(self.random_state + 1000 * i)
+                net = MLP(in_dim=X.shape[1], out_dim=2 * y.shape[1], hidden_dims=tuple(self.hidden_dims),
+                          dropout=self.dropout).to(device)
+                optimizer = torch.optim.AdamW(net.parameters(), lr=self.lr, weight_decay=self.weight_decay)
+                bce = nn.BCEWithLogitsLoss()
+                loader = DataLoader(dataset, batch_size=self.batch_size, shuffle=True,
+                                    drop_last=len(X) > self.batch_size)
+                net.train()
+                for epoch in range(self.epochs):
+                    total_loss = 0.0
+                    for xb, db, lb in loader:
+                        xb, db, lb = xb.to(device), db.to(device), lb.to(device)
+                        optimizer.zero_grad()
+                        logits, pred_level = net(xb).chunk(2, dim=1)
+                        level_loss = (db * (pred_level - lb) ** 2).sum() / db.sum().clamp(min=1)
+                        loss = bce(logits, db) + level_loss
+                        if self.expression_weight:
+                            error = torch.sigmoid(logits) * (pred_level * sd + mean) - db * (lb * sd + mean)
+                            loss = loss + self.expression_weight * ((error / y_sd) ** 2).mean()
+                        loss.backward()
+                        optimizer.step()
+                        total_loss += loss.item()
+                    logger.debug(f"Network {i+1}, epoch {epoch+1}, Loss {total_loss:.4f}")
+            # Kept on the CPU so that model.pkl can be loaded without a GPU.
+            self.nets_.append(net.cpu().eval())
         return self
 
+    def _scale(self, X):
+        return (np.asarray(X, dtype=np.float32) - self.x_mean_) / self.x_sd_
+
     def predict_parts(self, X):
-        logits, level = forward_in_batches(self.net_, X).double().chunk(2, dim=1)
-        p_detect = torch.sigmoid(logits).numpy()
-        level = np.clip(level.numpy() * self.level_sd_ + self.level_mean_, 0, None)
+        # Models saved before these options existed hold one network, `net_`, and no input scaling.
+        nets = self.nets_ if hasattr(self, "nets_") else [self.net_]
+        if getattr(self, "x_sd_", None) is not None:
+            X = self._scale(X)
+        p_detect = level = 0.0
+        for net in nets:
+            logits, z = forward_in_batches(net, X).double().chunk(2, dim=1)
+            p_detect = p_detect + torch.sigmoid(logits).numpy() / len(nets)
+            level = level + np.clip(z.numpy() * self.level_sd_ + self.level_mean_, 0, None) / len(nets)
         p_detect[:, self.always_] = 1.0
         p_detect[:, self.never_] = 0.0
         level[:, self.never_] = 0.0

@@ -166,3 +166,31 @@ def test_metrics_are_nan_where_undefined():
     assert first["detection_rate"] == 0.5
     assert first["auroc"] == 1.0 and first["level_pearson"] == pytest.approx(1.0)
     assert np.isnan(second["auroc"]) and second["level_pearson"] == pytest.approx(1.0)
+
+
+def test_mlp_settings_reach_the_network_and_keep_the_signal():
+    X_train, X_test, y_train, y_test, *_ = _data()
+    X_train, X_test = X_train * [100, 1, 1, 1, 1, 1, 1, .01], X_test * [100, 1, 1, 1, 1, 1, 1, .01]
+    params = {"hidden_dims": [32], "dropout": 0.1, "weight_decay": 0.1, "scale_input": True,
+              "expression_weight": 1.0, "n_nets": 2, "epochs": 15}
+
+    results, dump, reg = train_test_reg(X_train, X_test, y_train, y_test, genes=GENES, method="hurdle_mlp",
+                                        method_params=params)
+
+    assert len(reg.nets_) == 2 and reg.nets_[0].net[0].out_features == 32
+    p, level = reg.predict_parts(X_test)
+    assert ((p >= 0) & (p <= 1)).all() and (level >= 0).all()
+    np.testing.assert_allclose(dump["preds_all"], p * level)
+    assert results["pearson_mean"] > 0.5
+    with pytest.raises(ValueError, match="method_params"):
+        train_test_reg(X_train, X_test, y_train, y_test, genes=GENES, method="ridge", method_params=params)
+
+
+def test_mlp_saved_before_the_settings_existed_still_predicts():
+    X_train, X_test, y_train, *_ = _data(n_train=300, n_test=20)
+    model = HurdleMLP(epochs=2).fit(X_train, y_train)
+    expected = model.predict(X_test)
+    model.net_ = model.nets_[0]
+    for name in ("nets_", "x_mean_", "x_sd_", "scale_input", "n_nets"):
+        delattr(model, name)
+    np.testing.assert_allclose(model.predict(X_test), expected)

@@ -53,6 +53,7 @@ dependencies = [
 
 [project.optional-dependencies]
 gpu = ["cupy", "cuml", "cucim"]
+cellvit = ["cellvit-light", "gdown"]
 test = ["pytest"]
 spatialdata = ["spatialdata"]
 

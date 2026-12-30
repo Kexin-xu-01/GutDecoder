@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from gutdecoder.bench.hierarchical import GLIA, NEURON, OTHER, _links, _positions_um, neighbours
+from gutdecoder.bench.hierarchical import GLIA, NEURON, OTHER, _positions_um, link_groups, neighbours
 
 __all__ = ["neighbourhood_table", "ganglion_groups", "ganglion_table", "run"]
 
@@ -46,19 +46,8 @@ def neighbourhood_table(counts, y) -> pd.DataFrame:
 
 
 def ganglion_groups(xy, y, link_um=30.0, min_cells=5):
-    """Ganglion number of each cell, -1 for cells in none."""
-    from scipy import sparse
-    from scipy.sparse.csgraph import connected_components
-    out, rows = np.full(len(y), -1), np.flatnonzero(y == NEURON)
-    if not len(rows):
-        return out
-    i, j = _links(xy[rows], link_um).T
-    _, group = connected_components(sparse.coo_matrix((np.ones(len(i)), (i, j)), shape=(len(rows),) * 2), directed=False)
-    big = np.flatnonzero(np.bincount(group) >= min_cells)
-    number = np.full(group.max() + 1, -1)
-    number[big] = np.arange(len(big))
-    out[rows] = number[group]
-    return out
+    """Ganglion number of each cell of one sample, -1 for cells in none."""
+    return link_groups(y == NEURON, np.zeros(len(y), int), xy, min_cells, link_um)
 
 
 def ganglion_table(xy, group) -> pd.DataFrame:

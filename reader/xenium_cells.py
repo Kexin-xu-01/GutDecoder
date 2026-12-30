@@ -277,11 +277,47 @@ class SlideRegionArray:
             close()
 
 
+class _CziSlide:
+    """A CZI with OpenSlide's ``dimensions`` and ``read_region``; the last decoded blocks are kept in memory."""
+
+    def __init__(self, path, block=2048, n_blocks=16):
+        from functools import lru_cache
+
+        from gutdecoder.stain_norm._czi import open_czi
+        self.image, self.block = open_czi(path), block
+        order = "YXS" if "S" in self.image.dims.order else "YXC"
+        self.array = self.image.get_image_dask_data(order, T=0, Z=0, **({"C": 0} if order == "YXS" else {}))
+        self.dimensions = (int(self.array.shape[1]), int(self.array.shape[0]))
+        self._decode = lru_cache(maxsize=n_blocks)(self._read_block)
+
+    def _read_block(self, row, col):
+        from gutdecoder.stain_norm._readers import to_rgb_uint8
+        b = self.block
+        # One thread: patches are read inside DataLoader workers.
+        return to_rgb_uint8(self.array[row * b:(row + 1) * b, col * b:(col + 1) * b].compute(scheduler="synchronous"))
+
+    def read_region(self, location, level, size):
+        (x, y), (w, h), b = location, size, self.block
+        out = np.zeros((h, w, 3), np.uint8)
+        for row in range(y // b, (y + h - 1) // b + 1):
+            for col in range(x // b, (x + w - 1) // b + 1):
+                y0, y1 = max(y, row * b), min(y + h, (row + 1) * b)
+                x0, x1 = max(x, col * b), min(x + w, (col + 1) * b)
+                out[y0 - y:y1 - y, x0 - x:x1 - x] = self._decode(row, col)[y0 - row * b:y1 - row * b,
+                                                                         x0 - col * b:x1 - col * b]
+        return out
+
+    def close(self):
+        self._decode.cache_clear()
+
+
 def open_he_image(path) -> SlideRegionArray:
-    """Open an H&E slide lazily (TiffSlide for TIFF/OME-TIFF, else OpenSlide)."""
+    """Open an H&E slide lazily (TiffSlide for TIFF/OME-TIFF, AICSImageIO for CZI, else OpenSlide)."""
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(path)
+    if path.suffix.lower() == ".czi":
+        return SlideRegionArray(_CziSlide(path))
     if path.suffix.lower() in (".tif", ".tiff", ".btf"):
         try:
             import tiffslide

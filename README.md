@@ -75,6 +75,9 @@ Targets must be non-negative with real zeros, so do not z-score them. In `hurdle
 no more training rows than there are features use their mean level; the log lists them. Genes are fitted
 in batches, on the GPU when there is one.
 
+Change the `hurdle_mlp` network with `method_params` in the config file, e.g.
+`method_params: {hidden_dims: [512], dropout: 0.5, n_nets: 3}`; `bench/hurdle.py:HurdleMLP` lists the settings.
+
 For tuning and analysis, set `save_hurdle_parts: true` (`--save-hurdle-parts` in
 `bench.cell_centered train`). Each `split<i>/` then also gets:
 
@@ -131,6 +134,24 @@ python -m gutdecoder.bench.niche_eval <run>/<dataset>/<encoder> --target "Neural
 ```
 
 The last command reports any classification run per ROI, with false calls on neuron-free ROIs.
+
+#### Slides with H&E only
+
+`bench/he_niche.py` trains the same models on a grid of points instead of cells (`grid`, `embed`, `compare`, `fit`), with an
+optional 112 um scan that limits the detailed patches to tiles that may hold ENS. `inference/he_slides.py` applies them to
+slides without transcriptomics (`check`, `predict`, `summary`). `plot` shows them next to the Xenium
+section of the same block. Training and new patients are reported apart, and slide labels are only used by `check` and `summary`. Scans of one block from
+different labs (`slides.sources`) are separate slides. Config:
+`/project/gutdecoder/kxu/hest/code/10_classification/02_config/ENS_he_only.yaml`.
+
+The optional step `nuclei` segments the slides with CellViT through HEST (`pip install cellvit-light`, weights in
+`slides.nuclei.weights`). It does not change the calls: `summary` adds the number, size and CellViT class of the nuclei in each
+called group (`ganglia_nuclei.csv`) and repeats its table with group sizes in nuclei (`metrics_nuclei.csv`). CellViT has no
+class for neurons or glia. For any single slide:
+
+```bash
+python -m gutdecoder.wrappers.cellvit_wrapper slide.ndpi nuclei.parquet --weights CellViT-SAM-H-x40.pth --work-dir tmp/
+```
 
 ### Predict expression on new slides
 

@@ -5,14 +5,18 @@ Works on embeddings saved by ``bench/classification.py`` (no GPU). Each *variant
     two_stage          null: one three-class model
                        "multiply": P(neuron) = P(ENS) x P(neuron | ENS)
                        "gate": cells predicted ENS get P(neuron | ENS), all others are Other
-    gate_um            with "gate": judge the region, i.e. the mean P(ENS) of cells within this distance
+    unit               "cell": every cell is called on its own
+                       "patch": cells predicted ENS are linked into patches (within ``link_um``); each patch of at least
+                       ``min_cluster`` cells gets its mean probability and one call. For labels given to whole patches
+    gate_um            with "gate" or "patch": judge the region, i.e. the mean P(ENS) of cells within this distance
     datasets           names of patch sizes to concatenate per cell (default: the first)
     pca                PCA components, or null
     pca_per_scale      a separate PCA with ``pca`` components for each patch size, instead of one for all
     smooth_um          average probabilities over cells within this distance
     min_cluster        drop neuron calls in groups of fewer cells (linked within ``link_um``)
     threshold          "f1": neuron cut-off with the best F1; "capped": the one that finds most neuron cells while at
-                       most a share ``cap`` of all non-neuron cells is called; "argmax": likeliest class
+                       most a share ``cap`` of all non-neuron cells is called; "argmax": likeliest class.
+                       With unit "patch", F1 counts ganglia instead of cells
 
 Cut-offs come from inner cross-validation on the training samples. Whether a sample (ROI) contains neurons at all
 is the question at test time, so it is used neither for training nor for a cut-off, only to report results.
@@ -23,7 +27,8 @@ results is still optimistic; confirm the chosen one on new patients.
 
 Output has the layout of a classification run, with variants in place of encoders, so
 ``vis.classification`` and ``load_predictions`` read it. Also written: ``comparison.csv``, ``samples.csv``,
-``pcs.csv`` (if there are several patch sizes) and, per split, ``thresholds.json``.
+``pcs.csv`` (if there are several patch sizes) and, per split, ``thresholds.json``. For every variant the tables also
+count ganglia: true ones that were found, and called ones that are true (see ``ganglion_scores``).
 """
 from __future__ import annotations
 
@@ -43,14 +48,16 @@ from gutdecoder.bench.classification import (METRICS, _collapse_labels, _decode,
 from gutdecoder.bench.niche_eval import sample_table, summarise
 
 __all__ = ["Variant", "Cells", "load_cells", "NicheModel", "combine", "choose_thresholds", "call_labels",
-           "inner_folds", "smooth", "keep_groups", "compare_pcs", "run_hierarchical"]
+           "inner_folds", "smooth", "link_groups", "keep_groups", "ganglion_scores", "compare_pcs", "run_hierarchical"]
 
 NEURON, GLIA, OTHER = 0, 1, 2  # columns of every probability matrix
+GANGLION = (5, 30.0)  # at least 5 neuron cells linked within 30 um; used to count ganglia, the same for every variant
 
 
 @dataclass
 class Variant:
     two_stage: str | None = None
+    unit: str = "cell"
     gate_um: float = 0.0
     datasets: list | None = None
     pca: int | None = None
@@ -69,12 +76,21 @@ class Variant:
             raise ValueError(f"threshold must be 'f1', 'capped' or 'argmax', got {self.threshold!r}")
         if self.two_stage == "gate" and self.threshold == "argmax":
             raise ValueError("two_stage 'gate' needs a chosen cut-off: use threshold 'f1' or 'capped'")
-        if self.gate_um and self.two_stage != "gate":
-            raise ValueError("gate_um only applies to two_stage 'gate'")
+        if self.unit not in ("cell", "patch"):
+            raise ValueError(f"unit must be 'cell' or 'patch', got {self.unit!r}")
+        if self.unit == "patch" and (not self.two_stage or self.threshold != "f1"):
+            raise ValueError("unit 'patch' needs two_stage 'gate' or 'multiply', and threshold 'f1'")
+        if self.gate_um and not self.gated:
+            raise ValueError("gate_um only applies to two_stage 'gate' or unit 'patch'")
         if self.pca_per_scale and not self.pca:
             raise ValueError("pca_per_scale needs pca, the components per patch size")
         if not 0 <= self.cap < 1:
             raise ValueError("cap must be in [0, 1)")
+
+    @property
+    def gated(self):
+        """Whether cells are first called ENS or not, with a cut-off of its own."""
+        return self.two_stage == "gate" or self.unit == "patch"
 
 
 @dataclass
@@ -184,22 +200,44 @@ def smooth(proba, samples, xy, radius_um):
     return out
 
 
-def keep_groups(called, samples, xy, min_cells, link_um):
-    """Calls that belong to a group of at least ``min_cells`` linked calls, and the groups per sample."""
+def link_groups(member, samples, xy, min_cells, link_um):
+    """Group number of each cell, -1 if in none: members within ``link_um`` are linked, small groups are left out."""
     from scipy import sparse
     from scipy.sparse.csgraph import connected_components
-    kept, groups = np.zeros(len(called), dtype=bool), {}
-    for s, rows in _per_sample(samples):
-        rows = rows[called[rows]]
-        groups[s] = 0
+    out, n = np.full(len(member), -1), 0
+    for _, rows in _per_sample(samples):
+        rows = rows[member[rows]]
         if not len(rows):
             continue
         i, j = _links(xy[rows], link_um).T
         _, group = connected_components(sparse.coo_matrix((np.ones(len(i)), (i, j)), shape=(len(rows),) * 2),
                                         directed=False)
-        big = np.bincount(group) >= min_cells
-        kept[rows], groups[s] = big[group], int(big.sum())
-    return kept, groups
+        big = np.flatnonzero(np.bincount(group) >= min_cells)
+        number = np.full(group.max() + 1, -1)
+        number[big] = np.arange(n, n + len(big))
+        out[rows], n = number[group], n + len(big)
+    return out
+
+
+def keep_groups(called, samples, xy, min_cells, link_um):
+    """Calls that belong to a group of at least ``min_cells`` linked calls, and the groups per sample."""
+    group = link_groups(called, samples, xy, min_cells, link_um)
+    return group >= 0, {s: len(np.unique(group[rows][group[rows] >= 0])) for s, rows in _per_sample(samples)}
+
+
+def ganglion_scores(called, truth, overlap=0.25) -> dict:
+    """Compare called with true ganglia, given the group number of each cell in both (-1 = none).
+
+    A true ganglion is found if at least a share ``overlap`` of its cells is called; a called one is true if at
+    least that share of its cells lies in true ganglia.
+    """
+    def matched(group, other):
+        inside = group >= 0
+        size = np.bincount(group[inside])
+        shared = np.bincount(group[inside], weights=other[inside] >= 0)
+        return int((size > 0).sum()), int((shared[size > 0] >= overlap * size[size > 0]).sum())
+    (n, found), (n_called, right) = matched(truth, called), matched(called, truth)
+    return {"ganglia": n, "ganglia_found": found, "called_ganglia": n_called, "called_ganglia_true": right}
 
 
 # ---------------------------------------------------------------- model
@@ -260,14 +298,28 @@ def _ens_score(raw, samples, xy, variant):
     return smooth(raw[:, :1], samples, xy, max(variant.gate_um, variant.smooth_um))[:, 0]
 
 
+def _ens_patches(raw, samples, xy, variant, gate):
+    return link_groups(_ens_score(raw, samples, xy, variant) >= gate, samples, xy, variant.min_cluster, variant.link_um)
+
+
 def combine(raw, samples, xy, variant: Variant, gate=None):
     """P(neuron), P(glia), P(other) from the output of ``NicheModel.predict``, smoothed as the variant asks.
 
     With "gate", neuron vs glia is only judged, and only averaged, among cells whose P(ENS) reaches ``gate``.
+    With unit "patch", such cells are linked and every cell gets the mean of its patch.
     """
     if not variant.two_stage:
         return smooth(raw, samples, xy, variant.smooth_um)
     ens, neuron = raw.T
+    if variant.unit == "patch":
+        group = _ens_patches(raw, samples, xy, variant, gate)
+        if variant.two_stage == "gate":
+            ens = np.ones(len(raw))
+        out, inside = np.tile([0.0, 0.0, 1.0], (len(raw), 1)), group >= 0
+        size = np.bincount(group[inside])
+        for column, p in enumerate((ens * neuron, ens * (1 - neuron), 1 - ens)):
+            out[inside, column] = (np.bincount(group[inside], weights=p[inside]) / size)[group[inside]]
+        return out
     if variant.two_stage == "multiply":
         return smooth(np.column_stack([ens * neuron, ens * (1 - neuron), 1 - ens]), samples, xy, variant.smooth_um)
     inside = _ens_score(raw, samples, xy, variant) >= gate
@@ -308,7 +360,8 @@ def _out_of_fold(cells, sample_ids, patients, variant, names, seed):
 
 def _neuron_calls(score, threshold, samples, xy, variant):
     called = score >= threshold
-    return called if variant.min_cluster <= 1 else keep_groups(called, samples, xy, variant.min_cluster, variant.link_um)[0]
+    # With unit "patch", whole patches are called and small ones are gone already.
+    return called if variant.min_cluster <= 1 or variant.unit == "patch" else keep_groups(called, samples, xy, variant.min_cluster, variant.link_um)[0]
 
 
 def _best_f1(truth, score):
@@ -341,10 +394,35 @@ def _neuron_cut(score, truth, samples, xy, variant, n_options=200):
     return cut
 
 
+def _ganglion_cut(score, group, truth):
+    """Cut-off on the patch score with the best F1 over ganglia: share found and share of called ones that are true.
+
+    It lies halfway to the next lower patch score: the same calls on these samples, with room for a slightly weaker ganglion.
+    If all patches are to be called there is no such score, and the cut-off is 0.5 (or the lowest score if that is lower).
+    """
+    use = (group >= 0) | (truth >= 0)
+    score, group, truth = score[use], group[use], truth[use]
+    best, cut = 0.0, float(np.nextafter(1.0, 2.0))
+    options = np.unique(score[group >= 0])
+    for lower, t in zip([None, *options[:-1]], options):
+        g = ganglion_scores(np.where(score >= t, group, -1), truth)
+        recall, precision = g["ganglia_found"] / max(g["ganglia"], 1), g["called_ganglia_true"] / max(g["called_ganglia"], 1)
+        f1 = 2 * precision * recall / max(precision + recall, 1e-12)
+        if f1 > 0 and f1 >= best:  # among equals, the strictest
+            best, cut = f1, float(min(t, 0.5) if lower is None else (lower + t) / 2)
+    if not best:
+        logger.warning("No patch cut-off finds a ganglion in the training samples: nothing will be called neuron")
+    return cut
+
+
 def choose_thresholds(raw, y, samples, xy, variant: Variant) -> dict:
     """Cut-offs for ENS (with "gate"), neuron and glia from out-of-fold output of the training samples."""
-    gate = _best_f1(y != OTHER, _ens_score(raw, samples, xy, variant)) if variant.two_stage == "gate" else None
+    gate = _best_f1(y != OTHER, _ens_score(raw, samples, xy, variant)) if variant.gated else None
     proba = combine(raw, samples, xy, variant, gate)
+    if variant.unit == "patch":
+        neuron = _ganglion_cut(proba[:, NEURON], _ens_patches(raw, samples, xy, variant, gate),
+                               link_groups(y == NEURON, samples, xy, *GANGLION))
+        return {"gate": gate, "neuron": neuron, "glia": None}
     neuron = _neuron_cut(proba[:, NEURON], y == NEURON, samples, xy, variant)
     glia = None  # with "gate", every other cell inside is glia
     if gate is None:
@@ -358,7 +436,7 @@ def call_labels(proba, samples, xy, variant: Variant, thresholds=None):
     if thresholds is None:
         return proba.argmax(axis=1)
     neuron = _neuron_calls(proba[:, NEURON], thresholds["neuron"], samples, xy, variant)
-    glia = proba[:, OTHER] < 1 if variant.two_stage == "gate" else proba[:, GLIA] >= thresholds["glia"]
+    glia = proba[:, OTHER] < 1 if variant.gated else proba[:, GLIA] >= thresholds["glia"]
     return np.where(neuron, NEURON, np.where(glia, GLIA, OTHER))
 
 
@@ -486,17 +564,19 @@ def run_hierarchical(dataset_dirs, results_dir, embed_dir, encoder, variants: di
             label = np.asarray(classes, dtype=object)
             preds = pd.DataFrame({"sample_id": samples, "label": label[cells.y[rows]], "pred": label[called],
                                   **{f"prob_{c}": proba[:, j] for j, c in enumerate(classes)}})
-            # Groups are counted the same way for every variant.
-            _, groups = keep_groups(called == NEURON, samples, xy, 5, 30.0)
+            called_group = link_groups(called == NEURON, samples, xy, *GANGLION)
+            true_group = link_groups(cells.y[rows] == NEURON, samples, xy, *GANGLION)
+            ganglia = {s: ganglion_scores(called_group[r], true_group[r]) for s, r in _per_sample(samples)}
             table = sample_table(preds, neuron)
-            table["called_groups"] = table["sample_id"].map(groups)
+            table = table.join(pd.DataFrame([ganglia[s] for s in table["sample_id"]], index=table.index))
             tables.append(table.assign(variant=name, split=i, patient=table["sample_id"].map(patients)))
             comparison.append({"variant": name, "split": i, **summarise(preds, neuron, report_cap),
-                               "groups_in_free": int(table.loc[table["free"], "called_groups"].sum()),
+                               "groups_in_free": int(table.loc[table["free"], "called_ganglia"].sum()),
+                               **{k: int(table[k].sum()) for k in ("ganglia", "ganglia_found", "called_ganglia", "called_ganglia_true")},
                                # ROI call: ganglionic if it has at least one called group
                                "neuron_rois": int((~table["free"]).sum()),
-                               "neuron_rois_called": int((~table["free"] & (table["called_groups"] > 0)).sum()),
-                               "free_rois_called": int((table["free"] & (table["called_groups"] > 0)).sum()),
+                               "neuron_rois_called": int((~table["free"] & (table["called_ganglia"] > 0)).sum()),
+                               "free_rois_called": int((table["free"] & (table["called_ganglia"] > 0)).sum()),
                                "glia_average_precision": summarise(preds, glia, report_cap)["average_precision"],
                                "macro_f1": results[-1]["macro_f1"]})
             logger.info(json.dumps(comparison[-1]))

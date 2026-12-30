@@ -13,13 +13,24 @@ from pathlib import Path
 
 import pandas as pd
 
-__all__ = ["clean_sample_id", "SampleRow"]
+__all__ = ["clean_sample_id", "patient_key", "SampleRow"]
 
 
 def clean_sample_id(value) -> str:
     """Normalise a sample ID: NFKC Unicode form, all whitespace removed; NaN becomes ""."""
     text = "" if pd.isna(value) else str(value)
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
+
+
+def patient_key(value) -> str | None:
+    """Patient number written one way: "4875/25", "4875_25_A" and "4875 25 B - 2024.ome" all give "4875/25".
+
+    Dates such as 2025-06-16 are not patient numbers. Text without such a number is returned stripped; None if there is no text.
+    """
+    if pd.isna(value) or not str(value).strip():
+        return None
+    match = re.search(r"(?<!\d)(?!20\d\d[_-]\d\d[_-]\d\d)(\d{3,6})[\s/_-]{1,3}(\d{2})(?!\d)", str(value))
+    return f"{int(match.group(1))}/{match.group(2)}" if match else str(value).strip()
 
 
 def _to_int(value) -> int | None:

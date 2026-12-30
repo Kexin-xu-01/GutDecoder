@@ -71,8 +71,38 @@ def _mpp_or_guess(mpp, path: Path) -> float:
     return float(mpp)
 
 
+def _mpp_from_philips(description):
+    """MPP from the XML that Philips scanners (UFS) write into a TIFF, or None if it is not such a file.
+
+    These TIFFs have no resolution tags. The XML gives the spacing in mm as "row" "column", once for the image and once
+    per pyramid level; the finest is the full resolution. Label and macro images in the same XML are skipped.
+    """
+    if not description or "DPUfsImport" not in description:
+        return None
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring(description.strip().encode("utf-8"))
+    except ET.ParseError:
+        return None
+    images = [d for d in root.iter("DataObject") if d.get("ObjectType") == "DPScannedImage"]
+    kinds = [next((a.text for a in d.iter("Attribute") if a.get("Name") == "PIM_DP_IMAGE_TYPE"), None) for d in images]
+    found = []
+    for image, kind in zip(images, kinds):
+        if kind is not None and kind.strip() != "WSI":
+            continue
+        for a in image.iter("Attribute"):
+            if a.get("Name") == "DICOM_PIXEL_SPACING":
+                values = [float(v) for v in (a.text or "").replace('"', " ").split()]
+                if values and values[-1] > 0:
+                    found.append(values[-1] * 1000)
+    return min(found) if found else None
+
+
 def _mpp_from_tifffile(tf_page):
-    """MPP from a tifffile page's XResolution/ResolutionUnit tags, or None if they are absent."""
+    """MPP from a tifffile page: Philips XML, else the XResolution/ResolutionUnit tags; None if both are absent."""
+    philips = _mpp_from_philips(getattr(tf_page, "description", None))
+    if philips is not None:
+        return philips
     res_unit = tf_page.tags.get("ResolutionUnit")
     x_res = tf_page.tags.get("XResolution")
     if res_unit is None or x_res is None:

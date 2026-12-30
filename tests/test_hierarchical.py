@@ -5,7 +5,8 @@ import pandas as pd
 import pytest
 
 from gutdecoder.bench.hierarchical import (GLIA, NEURON, OTHER, Cells, NicheModel, Variant, call_labels, choose_thresholds,
-                                           combine, compare_pcs, inner_folds, keep_groups, run_hierarchical, smooth)
+                                           combine, compare_pcs, ganglion_scores, inner_folds, keep_groups,
+                                           link_groups, run_hierarchical, smooth)
 from gutdecoder.bench.niche_eval import cap_threshold, load_run, sample_table, summarise
 
 NAMES = {"neuron": "Neuron niche", "glia": "Glia niche"}
@@ -112,6 +113,52 @@ def test_gate_uses_neuron_vs_glia_only_inside_ens():
             Variant(**bad)
 
 
+def _patches():
+    """A neuron patch, a glia patch, a lone ENS cell and a non-ENS cell, 10 um apart within patches."""
+    xy = np.array([[0, 0], [10, 0], [20, 0], [500, 0], [510, 0], [520, 0], [900, 0], [30, 0.]])
+    raw = np.array([[.9, .9], [.9, .2], [.9, .7], [.8, .3], [.8, .1], [.8, .2], [.9, .99], [.1, .9]])
+    y = np.array([NEURON] * 3 + [GLIA] * 3 + [OTHER] * 2)
+    return raw, np.array(["a"] * 8, dtype=object), xy, y
+
+
+@pytest.mark.parametrize("mode, neuron, glia", [("gate", .6, .2), ("multiply", .54, .16)])
+def test_patch_unit_gives_one_call_per_patch(mode, neuron, glia):
+    raw, samples, xy, y = _patches()
+    v = Variant(two_stage=mode, unit="patch", min_cluster=3)
+    proba = combine(raw, samples, xy, v, gate=.5)
+    np.testing.assert_allclose(proba[:, NEURON], [neuron] * 3 + [glia] * 3 + [0, 0])
+    np.testing.assert_allclose(proba.sum(axis=1), 1)
+    # The second cell looks like glia on its own; the lone cell looks like a neuron but forms no patch.
+    called = call_labels(proba, samples, xy, v, {"gate": .5, "neuron": .5, "glia": None})
+    assert called.tolist() == y.tolist()
+    for bad in ({"unit": "patch"}, {"unit": "patch", "two_stage": "gate", "threshold": "capped"}, {"unit": "x"}):
+        with pytest.raises(ValueError):
+            Variant(**bad)
+
+
+def test_ganglia_are_matched_by_overlap():
+    truth = np.array([0, 0, 0, 0, 1, 1, 1, 1, -1, -1, -1, -1])
+    called = np.array([3, -1, -1, -1, -1, -1, -1, -1, 7, 7, 7, 3])
+    assert ganglion_scores(called, truth) == {"ganglia": 2, "ganglia_found": 1, "called_ganglia": 2, "called_ganglia_true": 1}
+    none = np.full(12, -1)
+    assert ganglion_scores(none, truth)["ganglia_found"] == 0 and ganglion_scores(called, none)["ganglia"] == 0
+
+
+def test_patch_cut_off_is_chosen_on_ganglia_without_sample_status():
+    cells = _cells()
+    rng = np.random.default_rng(3)
+    ens = cells.y != OTHER
+    raw = np.column_stack([np.where(ens, .9, .1), np.where(cells.y == NEURON, .8, .3)]) + rng.uniform(-.05, .05, (len(ens), 2))
+    v = Variant(two_stage="gate", unit="patch", min_cluster=5)
+    t = choose_thresholds(raw, cells.y, cells.samples, cells.xy, v)
+    proba = combine(raw, cells.samples, cells.xy, v, t["gate"])
+    called = call_labels(proba, cells.samples, cells.xy, v, t) == NEURON
+    assert called[cells.y == NEURON].mean() > .95 and not called[np.isin(cells.samples, ["s0", "s3"])].any()
+    truth = link_groups(cells.y == NEURON, cells.samples, cells.xy, 5, 30)
+    found = ganglion_scores(link_groups(called, cells.samples, cells.xy, 5, 30), truth)
+    assert found == {"ganglia": 4, "ganglia_found": 4, "called_ganglia": 4, "called_ganglia_true": 4}
+
+
 def test_pc_table_finds_what_patch_sizes_share():
     cells = _cells()
     cells.features["b"] = cells.features["a"] @ np.linalg.qr(np.random.default_rng(0).normal(size=(6, 6)))[0]
@@ -200,14 +247,15 @@ def test_run_compares_variants_and_keeps_the_classification_layout(tmp_path):
     patients = {s: "p1" if s in ids[:3] else "p2" for s in ids}
     args = dict(neuron=NAMES["neuron"], glia=NAMES["glia"], patch_um=4, patients=patients)
     variants = {"baseline": {"threshold": "argmax"},
-                "full": {"two_stage": "gate", "datasets": ["small", "large"], "smooth_um": 5, "min_cluster": 3}}
+                "full": {"two_stage": "gate", "datasets": ["small", "large"], "smooth_um": 5, "min_cluster": 3},
+                "patch": {"two_stage": "multiply", "unit": "patch", "min_cluster": 5}}
     run, table = run_hierarchical([first, second], tmp_path / "results", tmp_path / "emb", "enc", variants, **args)
 
-    assert table["variant"].tolist() == ["baseline"] * 2 + ["full"] * 2
+    assert table["variant"].tolist() == ["baseline"] * 2 + ["full"] * 2 + ["patch"] * 2
     assert (table["average_precision"] > 0.95).all()
     assert (table["free_samples"] == 1).all()
     dataset, encoders, config = load_classification_run(run)
-    assert dataset == "small" and set(encoders["encoder_name"]) == {"baseline", "full"}
+    assert dataset == "small" and set(encoders["encoder_name"]) == {"baseline", "full", "patch"}
     assert config["label_col"] == "cell_type"
     preds = load_run(run / "small" / "full")
     assert len(preds) == len(cells.y) and set(preds["pred"]) <= {*NAMES.values(), "Other"}
@@ -217,6 +265,7 @@ def test_run_compares_variants_and_keeps_the_classification_layout(tmp_path):
     assert set(chosen) == {"gate", "neuron", "glia"} and chosen["gate"] is not None
     assert (table["neuron_rois"] == 2).all() and (table["neuron_rois_called"] == 2).all()
     assert (table["free_rois_called"] == 0).all()
+    assert (table["ganglia_found"] == table["ganglia"]).all() and (table["ganglia"] >= 2).all()
     assert set(pd.read_csv(run / "small" / "pcs.csv")["dataset"]) == {"small", "large"}
 
     with pytest.raises(ValueError, match="both training and test"):
